@@ -46,6 +46,8 @@ git add -f public/static .dist .js/src/plugins total.svg
 git commit -m "chore: Publish Plugins"
 git push -f origin "$dist"
 
-git checkout -f "$current"
+if [ "$current" != "HEAD" ] && [ -n "$current" ]; then
+    git checkout -f "$current"
+fi
 rm -rf .js .dist total.svg
 echo "✅ Published to $dist"
