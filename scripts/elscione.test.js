@@ -115,7 +115,7 @@ function buildSampleEpub() {
     {
       name: 'OEBPS/text/ch1.xhtml',
       content:
-        '<html><body><h1>Chapter 1</h1><p>Hello Elscione!</p><img src="img.png"/><script>bad()</script></body></html>',
+        '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script type="text/javascript" src="../js/kobo.js"/></head><body><h1>Chapter 1</h1><p class="body"><span class="koboSpan">Hello Elscione!</span></p><img src="img.png"/><script>bad()</script></body></html>',
     },
     {
       name: 'OEBPS/text/ch2.xhtml',
@@ -152,13 +152,13 @@ async function createPlugin(handler) {
 }
 
 describe('Elscione multi-language plugin', () => {
-  it('exposes expected metadata, version 1.1.0, collection and server filters', async () => {
+  it('exposes expected metadata, version 1.2.0, collection and server filters', async () => {
     const plugin = await createPlugin(async () => makeResponse(''));
     assert.equal(plugin.id, 'elscione');
     assert.equal(plugin.name, 'Elscione');
     assert.equal(plugin.site, 'https://server.elsci.one/');
     assert.equal(plugin.icon, 'src/multi/elscione/icon.png');
-    assert.equal(plugin.version, '1.1.0');
+    assert.equal(plugin.version, '1.2.0');
     assert.ok(plugin.filters.collection.options.length >= 5);
     assert.equal(plugin.filters.server.options.length, 2);
   });
@@ -344,8 +344,136 @@ describe('Elscione multi-language plugin', () => {
     assert.ok(html.includes('<p>Hello Elscione!</p>'));
     assert.ok(html.includes('<hr />'));
     assert.ok(html.includes('<p>Second section text.</p>'));
+    assert.ok(!html.includes('koboSpan'));
     assert.ok(!html.includes('<script'));
     assert.ok(!html.includes('<img'));
+  });
+
+  it('handles missing options, string filter values, mirror fallback, and omits forbidden Origin header', async () => {
+    const postHeadersSeen = [];
+    const plugin = await createPlugin(async (url, init) => {
+      if (init?.method === 'POST') {
+        postHeadersSeen.push(init.headers || {});
+        const reqBody = JSON.parse(init.body || '{}');
+        const dir = (reqBody.items && reqBody.items.href) || '/Books/';
+        return makeResponse(
+          JSON.stringify({ items: [{ href: `${dir}FallbackBook/` }] }),
+        );
+      }
+      if (url.startsWith('https://server.elsci.one/')) {
+        return makeResponse('Blocked', 403, { 'cf-mitigated': 'challenge' });
+      }
+      return makeResponse('<div id="items"><a href="Dune/">Dune</a></div>');
+    });
+
+    // Called with no options object (as some third-party apps do)
+    const fallbackResults = await plugin.popularNovels(1);
+    assert.deepEqual(fallbackResults, [
+      {
+        name: 'FallbackBook',
+        path: 'Officially%20Translated%20Light%20Novels/FallbackBook/',
+      },
+    ]);
+    assert.equal(postHeadersSeen.length, 1);
+    assert.equal(postHeadersSeen[0].Origin, undefined);
+
+    // String filter values instead of { value } objects
+    const strFilterResults = await plugin.popularNovels(1, {
+      filters: {
+        collection: '/Books/',
+        server: 'https://server.elscione.com/',
+      },
+    });
+    assert.equal(strFilterResults[0].name, 'FallbackBook');
+    assert.equal(strFilterResults[0].path, 'Books/FallbackBook/');
+    assert.equal(
+      plugin.resolveUrl('https://server.elscione.com/Books/Dune/'),
+      'https://server.elscione.com/Books/Dune/',
+    );
+    assert.equal(plugin.resolveUrl(''), 'https://server.elscione.com/');
+  });
+
+  it('extracts large EPUBs via HTTP 206 Range and falls back to blob/FileReader when arrayBuffer is absent', async () => {
+    const bigImage = Buffer.alloc(2.4 * 1024 * 1024, 0x41).toString('latin1');
+    const rangeEpub = buildTestZip([
+      {
+        name: 'META-INF/container.xml',
+        content:
+          '<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>',
+        deflate: false,
+      },
+      {
+        name: 'OEBPS/content.opf',
+        content:
+          '<?xml version="1.0"?><package><manifest><item id="c1" href="text/c1.xhtml"/><item id="i1" href="img/big.bin"/></manifest><spine><itemref idref="c1"/></spine></package>',
+      },
+      { name: 'OEBPS/img/big.bin', content: bigImage, deflate: false },
+      {
+        name: 'OEBPS/text/c1.xhtml',
+        content:
+          '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script src="../js/kobo.js"/></head><body><p><span class="koboSpan">Elscione Range OK</span></p></body></html>',
+      },
+    ]);
+
+    let bytesSent = 0;
+    const rangePlugin = await createPlugin(async (url, init) => {
+      const range = init?.headers?.Range;
+      if (!range) {
+        bytesSent += rangeEpub.length;
+        return makeResponse(rangeEpub, 200, {
+          'content-type': 'application/epub+zip',
+        });
+      }
+      const total = rangeEpub.length;
+      const suffix = range.match(/^bytes=-(\d+)$/);
+      const span = range.match(/^bytes=(\d+)-(\d+)$/);
+      const start = suffix
+        ? Math.max(0, total - parseInt(suffix[1], 10))
+        : parseInt(span[1], 10);
+      const end = suffix
+        ? total - 1
+        : Math.min(total - 1, parseInt(span[2], 10));
+      const slice = rangeEpub.subarray(start, end + 1);
+      bytesSent += slice.length;
+      return makeResponse(slice, 206, {
+        'content-type': 'application/epub+zip',
+        'content-range': `bytes ${start}-${end}/${total}`,
+        'content-length': String(slice.length),
+      });
+    });
+    const rangeHtml = await rangePlugin.parseChapter('Books/Big/Vol1.epub');
+    assert.ok(rangeHtml.includes('<p>Elscione Range OK</p>'));
+    assert.ok(!rangeHtml.includes('koboSpan'));
+    assert.ok(bytesSent < 200 * 1024);
+
+    // Simulate older RN/third-party runtime without response.arrayBuffer()
+    const epubBuffer = buildSampleEpub();
+    const origFileReader = globalThis.FileReader;
+    globalThis.FileReader = class MockFileReader {
+      readAsDataURL(blob) {
+        queueMicrotask(() => {
+          this.result = `data:application/epub+zip;base64,${blob.toString('base64')}`;
+          if (this.onloadend) this.onloadend();
+        });
+      }
+    };
+    try {
+      const blobPlugin = await createPlugin(async () => ({
+        ok: true,
+        status: 200,
+        headers: {
+          get: name =>
+            name.toLowerCase() === 'content-type'
+              ? 'application/epub+zip'
+              : null,
+        },
+        blob: async () => epubBuffer,
+      }));
+      const blobHtml = await blobPlugin.parseChapter('Books/Old/Vol1.epub');
+      assert.ok(blobHtml.includes('<p>Hello Elscione!</p>'));
+    } finally {
+      globalThis.FileReader = origFileReader;
+    }
   });
 
   it('detects Cloudflare challenges on both directory and HTML-returned EPUB requests', async () => {
@@ -386,7 +514,8 @@ describe('Elscione multi-language plugin', () => {
     assert.ok(fs.existsSync(COMPILED_PLUGIN_PATH));
     const code = fs.readFileSync(COMPILED_PLUGIN_PATH, 'utf8');
     assert.ok(code.includes('elscione'));
-    assert.ok(code.includes('1.1.0'));
+    assert.ok(code.includes('1.2.0'));
+    assert.ok(code.includes('content-range'));
     assert.ok(code.includes('@libs/fetch'));
     assert.ok(code.includes('cheerio'));
     assert.ok(code.includes('@libs/filterInputs'));
