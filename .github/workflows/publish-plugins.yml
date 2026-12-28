@@ -29,10 +29,17 @@ jobs:
     name: Publish Plugins
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.ref_name }}
+      - name: Checkout Repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TARGET_REF: ${{ github.ref_name }}
+        run: |
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" \
+            clone --depth 1 --branch "$TARGET_REF" "https://github.com/${REPO}.git" .
+          git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic $AUTH"
 
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -51,3 +58,7 @@ jobs:
       - name: Publish Plugins
         run: npm run publish:plugins
         shell: bash
+
+      - name: Clean Auth Header
+        if: always()
+        run: git config --local --unset-all "http.https://github.com/.extraheader" || true
