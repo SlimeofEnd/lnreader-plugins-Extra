@@ -1,0 +1,51 @@
+name: Publish Plugins
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'plugins/**'
+      - 'public/**'
+      - 'src/**'
+      - 'scripts/build-plugin-manifest.js'
+      - 'scripts/languages.js'
+      - 'scripts/terser.js'
+      - 'scripts/publish-plugins.sh'
+      - 'tsconfig.production.json'
+      - 'package.json'
+      - '.github/workflows/publish-plugins.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Publish Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Publish Plugins
+        run: npm run publish:plugins
+        shell: bash

@@ -1,0 +1,43 @@
+{
+  "name": "lnreader-plugins-extra",
+  "version": "3.0.0",
+  "description": "Extra LNReader plugins repository (v3.0.0 compatible)",
+  "type": "module",
+  "scripts": {
+    "build:compile": "npx tsc --project tsconfig.production.json",
+    "build:manifest": "node ./scripts/build-plugin-manifest.js",
+    "build:manifest:dev": "node --env-file=.env ./scripts/build-plugin-manifest.js",
+    "build:full": "npm run build:compile && npm run build:manifest",
+    "publish:plugins": "chmod +x ./scripts/publish-plugins.sh && ./scripts/publish-plugins.sh",
+    "serve:dev": "npm run build:compile && npm run build:manifest:dev && node ./scripts/copy-legacy-plugin-path.js && npx serve",
+    "typecheck": "node scripts/typecheck-plugins.js plugins/japanese/*.ts",
+    "lint": "npx eslint .",
+    "lint:fix": "npx eslint . --fix",
+    "format": "prettier --write \"./**/*.{js,ts}\"",
+    "format:check": "prettier --check \"./**/*.{js,ts}\"",
+    "check:plugin": "node scripts/live-check-plugin.js",
+    "test": "node --test scripts/*.test.js"
+  },
+  "author": "SlimeofEnd",
+  "license": "MIT",
+  "dependencies": {
+    "terser": "^5.36.0",
+    "typescript": "^5.7.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.5.0",
+    "@types/node": "^22.0.0",
+    "cheerio": "^1.0.0",
+    "dayjs": "^1.11.13",
+    "esbuild": "^0.25.3",
+    "eslint": "^9.0.0",
+    "eslint-config-prettier": "^9.1.0",
+    "globals": "^15.6.0",
+    "htmlparser2": "^9.1.0",
+    "prettier": "^3.2.5",
+    "protobufjs": "^7.4.0",
+    "serve": "^14.2.4",
+    "typescript-eslint": "^8.0.0",
+    "urlencode": "^2.0.0"
+  }
+}
