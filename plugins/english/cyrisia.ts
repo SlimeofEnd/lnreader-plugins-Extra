@@ -49,6 +49,8 @@ type ZipEntry = {
   compressedSize: number;
   uncompressedSize: number;
   offset: number;
+  nameLength: number;
+  extraLength: number;
 };
 
 const PAGE_SIZE = 24;
@@ -56,9 +58,15 @@ const LATEST_WN_PAGE_SIZE = 18;
 const LATEST_LN_PAGE_SIZE = 6;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
-/** Per-entry and whole-volume caps so a huge EPUB cannot exhaust Hermes RAM. */
+/** Per-entry, range-fetch, and whole-volume caps for Hermes RAM safety. */
 const MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
 const MAX_CHAPTER_HTML = 4 * 1024 * 1024;
+const FULL_GET_THRESHOLD_BYTES = 2 * 1024 * 1024;
+const RANGE_TAIL_BYTES = 65536;
+const RANGE_COALESCE_GAP_BYTES = 65536;
+const RANGE_MAX_CHUNK_BYTES = 2 * 1024 * 1024;
+const RANGE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const LOCAL_HEADER_SLACK_BYTES = 512;
 
 const HEADERS = {
   Accept: 'application/json,text/html;q=0.9,*/*;q=0.8',
@@ -306,53 +314,298 @@ const decodeUtf8 = (bytes: Uint8Array): string => {
   return parts.join('');
 };
 
-/** Minimal read-only ZIP reader (central directory, stored/deflate). */
-class ZipArchive {
-  private entries: Record<string, ZipEntry> = {};
-  private view: DataView;
+const BASE64_CHARS =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-  constructor(private bytes: Uint8Array) {
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-    let eocd = bytes.length - 22;
-    while (eocd >= 0 && this.view.getUint32(eocd, true) !== 0x06054b50) eocd--;
-    if (eocd < 0) throw new Error('Downloaded file is not a valid EPUB/ZIP.');
-    const count = this.view.getUint16(eocd + 10, true);
-    let pos = this.view.getUint32(eocd + 16, true);
-    for (let i = 0; i < count; i++) {
-      if (this.view.getUint32(pos, true) !== 0x02014b50) break;
-      const nameLength = this.view.getUint16(pos + 28, true);
-      const extraLength = this.view.getUint16(pos + 30, true);
-      const commentLength = this.view.getUint16(pos + 32, true);
-      const name = decodeUtf8(bytes.subarray(pos + 46, pos + 46 + nameLength));
-      this.entries[name] = {
-        method: this.view.getUint16(pos + 10, true),
-        compressedSize: this.view.getUint32(pos + 20, true),
-        uncompressedSize: this.view.getUint32(pos + 24, true),
-        offset: this.view.getUint32(pos + 42, true),
+function base64ToBytes(raw: string): Uint8Array {
+  const commaIdx = raw.indexOf(',');
+  const cleaned = (commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw).replace(
+    /[^A-Za-z0-9+/=]/g,
+    '',
+  );
+  const len = cleaned.length;
+  if (len === 0) return new Uint8Array(0);
+  const pad =
+    cleaned.charAt(len - 1) === '='
+      ? cleaned.charAt(len - 2) === '='
+        ? 2
+        : 1
+      : 0;
+  const out = new Uint8Array(Math.floor((len * 3) / 4) - pad);
+  let outPos = 0;
+  for (let i = 0; i < len; i += 4) {
+    const a = BASE64_CHARS.indexOf(cleaned.charAt(i));
+    const b = BASE64_CHARS.indexOf(cleaned.charAt(i + 1));
+    const cChar = cleaned.charAt(i + 2);
+    const dChar = cleaned.charAt(i + 3);
+    const c = cChar === '=' ? 0 : BASE64_CHARS.indexOf(cChar);
+    const d = dChar === '=' ? 0 : BASE64_CHARS.indexOf(dChar);
+    if (a < 0 || b < 0 || c < 0 || d < 0) continue;
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    if (outPos < out.length) out[outPos++] = (triple >>> 16) & 0xff;
+    if (cChar !== '=' && outPos < out.length) {
+      out[outPos++] = (triple >>> 8) & 0xff;
+    }
+    if (dChar !== '=' && outPos < out.length) out[outPos++] = triple & 0xff;
+  }
+  return out.subarray(0, outPos);
+}
+
+/**
+ * Reads binary bytes from a Fetch Response across Node 22, Expo 58+ (expo/fetch),
+ * and older React Native / Expo 54 (whatwg-fetch without response.arrayBuffer).
+ */
+async function readResponseBytes(response: {
+  headers?: unknown;
+  arrayBuffer?: () => Promise<ArrayBuffer>;
+  blob?: () => Promise<unknown>;
+}): Promise<Uint8Array> {
+  let bytes: Uint8Array | null = null;
+  if (typeof response.arrayBuffer === 'function') {
+    try {
+      const buf = await response.arrayBuffer();
+      if (buf && typeof buf.byteLength === 'number') {
+        bytes = new Uint8Array(buf);
+      }
+    } catch {
+      bytes = null;
+    }
+  }
+  if (!bytes && typeof response.blob === 'function') {
+    const blob = await response.blob();
+    if (typeof FileReader !== 'undefined') {
+      bytes = await new Promise<Uint8Array>((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onloadend = () => {
+          const result = fr.result;
+          if (result instanceof ArrayBuffer) {
+            resolve(new Uint8Array(result));
+          } else if (typeof result === 'string') {
+            resolve(base64ToBytes(result));
+          } else {
+            reject(new Error('Unsupported FileReader result type.'));
+          }
+        };
+        fr.onerror = () => reject(new Error('Failed to read EPUB blob data.'));
+        fr.onabort = () => reject(new Error('Reading EPUB blob was aborted.'));
+        if (typeof fr.readAsDataURL === 'function') {
+          fr.readAsDataURL(blob as Blob);
+        } else {
+          reject(new Error('FileReader.readAsDataURL is unavailable.'));
+        }
+      });
+    }
+  }
+  if (!bytes) {
+    throw new Error(
+      'This LNReader version cannot read binary EPUB responses (missing arrayBuffer/FileReader support).',
+    );
+  }
+
+  // Catch silent mid-body truncation (e.g. Expo Android expo/fetch issue #50213).
+  const encoding = (
+    getHeader(response.headers, 'content-encoding') || ''
+  ).toLowerCase();
+  const contentLengthRaw = getHeader(response.headers, 'content-length');
+  if (
+    (!encoding || encoding === 'identity') &&
+    contentLengthRaw &&
+    /^\d+$/.test(contentLengthRaw.trim())
+  ) {
+    const expected = parseInt(contentLengthRaw.trim(), 10);
+    if (expected > 0 && bytes.length < expected) {
+      throw new Error(
+        `Incomplete EPUB download (${bytes.length} of ${expected} bytes received). Please retry.`,
+      );
+    }
+  }
+  return bytes;
+}
+
+type ContentRangeInfo = { start: number; end: number; total: number };
+
+function parseContentRange(header: string | null): ContentRangeInfo | null {
+  if (!header) return null;
+  const match = header.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+  if (!match) return null;
+  const start = parseInt(match[1], 10);
+  const end = parseInt(match[2], 10);
+  const total = parseInt(match[3], 10);
+  if (!isFinite(start) || !isFinite(end) || !isFinite(total)) return null;
+  if (total <= 0 || end < start || end >= total) return null;
+  return { start, end, total };
+}
+
+type EocdInfo = { count: number; cdSize: number; cdOffset: number };
+
+function findEocd(bytes: Uint8Array): EocdInfo {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let eocd = bytes.length - 22;
+  while (eocd >= 0) {
+    if (view.getUint32(eocd, true) === 0x06054b50) {
+      return {
+        count: view.getUint16(eocd + 10, true),
+        cdSize: view.getUint32(eocd + 12, true),
+        cdOffset: view.getUint32(eocd + 16, true),
       };
-      pos += 46 + nameLength + extraLength + commentLength;
+    }
+    eocd--;
+  }
+  throw new Error('Downloaded file is not a valid EPUB/ZIP.');
+}
+
+function parseCentralDirectory(
+  cdBytes: Uint8Array,
+  count: number,
+): Record<string, ZipEntry> {
+  const entries: Record<string, ZipEntry> = {};
+  const view = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.length);
+  let pos = 0;
+  for (let i = 0; i < count && pos + 46 <= cdBytes.length; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) break;
+    const nameLength = view.getUint16(pos + 28, true);
+    const extraLength = view.getUint16(pos + 30, true);
+    const commentLength = view.getUint16(pos + 32, true);
+    if (pos + 46 + nameLength > cdBytes.length) break;
+    const name = decodeUtf8(cdBytes.subarray(pos + 46, pos + 46 + nameLength));
+    entries[name] = {
+      method: view.getUint16(pos + 10, true),
+      compressedSize: view.getUint32(pos + 20, true),
+      uncompressedSize: view.getUint32(pos + 24, true),
+      offset: view.getUint32(pos + 42, true),
+      nameLength,
+      extraLength,
+    };
+    pos += 46 + nameLength + extraLength + commentLength;
+  }
+  return entries;
+}
+
+function lookupZipEntry(
+  entries: Record<string, ZipEntry>,
+  name: string,
+): ZipEntry | undefined {
+  return (
+    entries[name] ||
+    entries[name.replace(/^\.\//, '')] ||
+    entries[safeDecode(name)]
+  );
+}
+
+function extractEntryFromSlice(
+  slice: Uint8Array,
+  sliceStart: number,
+  entry: ZipEntry,
+): string | null {
+  const localPos = entry.offset - sliceStart;
+  if (localPos < 0 || localPos + 30 > slice.length) return null;
+  const view = new DataView(slice.buffer, slice.byteOffset, slice.length);
+  if (view.getUint32(localPos, true) !== 0x04034b50) {
+    throw new Error('Invalid EPUB local file header.');
+  }
+  const nameLength = view.getUint16(localPos + 26, true);
+  const extraLength = view.getUint16(localPos + 28, true);
+  const dataStart = localPos + 30 + nameLength + extraLength;
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > slice.length) return null;
+  if (entry.method !== 0 && entry.method !== 8) {
+    throw new Error(`Unsupported EPUB compression method (${entry.method}).`);
+  }
+  const data = slice.subarray(dataStart, dataEnd);
+  if (
+    (entry.method === 0 ? data.length : entry.uncompressedSize) >
+    MAX_DECOMPRESSED_BYTES
+  ) {
+    throw new Error('EPUB entry exceeded the size limit.');
+  }
+  const raw = entry.method === 0 ? data : inflate(data, entry.uncompressedSize);
+  return decodeUtf8(raw);
+}
+
+function cleanEpubSectionHtml(xhtml: string): string {
+  // Expand self-closing raw-text XHTML tags (e.g. Kobo's `<script src="../js/kobo.js"/>`)
+  // so HTML5 parsing does not swallow the rest of the document across any Cheerio version,
+  // while preserving raw UTF-8 output.
+  const normalizedXhtml = xhtml.replace(
+    /<(script|style|title|iframe|textarea)\b((?:"[^"]*"|'[^']*'|[^>"'])*)\/>/gi,
+    '<$1$2></$1>',
+  );
+  const $ = loadCheerio(normalizedXhtml);
+  $(
+    'script, style, img, svg, image, noscript, iframe, object, embed, link, meta',
+  ).remove();
+
+  const body = $('body');
+  if (!body.length || !body.text().trim()) return '';
+
+  // Unwrap Kobo/generic span wrappers inner-to-outer to remove huge DOM weight without losing formatting.
+  const spans = body.find('span').toArray();
+  for (let i = spans.length - 1; i >= 0; i--) {
+    const span = $(spans[i]);
+    const cls = span.attr('class') || '';
+    const style = span.attr('style') || '';
+    if (
+      !style &&
+      (!cls || /\bkoboSpan\b/i.test(cls)) &&
+      !/italic|bold|emph|strong|small-caps|sup|sub/i.test(cls)
+    ) {
+      span.replaceWith(span.html() || '');
     }
   }
 
-  readText(name: string): string | undefined {
-    const entry =
-      this.entries[name] ||
-      this.entries[name.replace(/^\.\//, '')] ||
-      this.entries[safeDecode(name)];
-    if (!entry) return undefined;
-    const nameLength = this.view.getUint16(entry.offset + 26, true);
-    const extraLength = this.view.getUint16(entry.offset + 28, true);
-    const start = entry.offset + 30 + nameLength + extraLength;
-    const data = this.bytes.subarray(start, start + entry.compressedSize);
-    if (
-      (entry.method === 0 ? data.length : entry.uncompressedSize) >
-      MAX_DECOMPRESSED_BYTES
-    ) {
-      throw new Error('EPUB entry exceeded the size limit.');
+  // Strip verbose publishing attributes to cut HTML size ~60% for faster Android WebView/sanitize-html.
+  const attrsToDrop = [
+    'class',
+    'id',
+    'style',
+    'epub:type',
+    'role',
+    'lang',
+    'xml:lang',
+    'xmlns',
+    'dir',
+    'align',
+  ];
+  body.find('*').each((_, el) => {
+    const node = $(el);
+    const attribs = (el as { attribs?: Record<string, string> }).attribs;
+    if (!attribs) return;
+    for (const key in attribs) {
+      if (!Object.prototype.hasOwnProperty.call(attribs, key)) continue;
+      if (
+        attrsToDrop.indexOf(key) !== -1 ||
+        key.indexOf('data-') === 0 ||
+        key.indexOf('xmlns:') === 0
+      ) {
+        node.removeAttr(key);
+      }
     }
-    const raw =
-      entry.method === 0 ? data : inflate(data, entry.uncompressedSize);
-    return decodeUtf8(raw);
+  });
+
+  const html = (body.html() || '').replace(/<!--[\s\S]*?-->/g, '').trim();
+  return html;
+}
+
+/** Minimal read-only ZIP reader (central directory, stored/deflate). */
+class ZipArchive {
+  private entries: Record<string, ZipEntry>;
+
+  constructor(private bytes: Uint8Array) {
+    const eocd = findEocd(bytes);
+    const cdSlice = bytes.subarray(
+      Math.max(0, Math.min(eocd.cdOffset, bytes.length)),
+    );
+    this.entries = parseCentralDirectory(cdSlice, eocd.count);
+  }
+
+  readText(name: string): string | undefined {
+    const entry = lookupZipEntry(this.entries, name);
+    if (!entry) return undefined;
+    const text = extractEntryFromSlice(this.bytes, 0, entry);
+    if (text === null) {
+      throw new Error('EPUB archive is truncated or corrupted.');
+    }
+    return text;
   }
 }
 
@@ -454,7 +707,7 @@ class Cyrisia implements Plugin.PluginBase {
   name = 'Cyrisia';
   icon = 'src/en/cyrisia/icon.png';
   site = 'https://cyrisia.com/';
-  version = '1.1.0';
+  version = '1.2.0';
 
   private bookshelfCache: BookshelfItem[] | null = null;
   private bookshelfCacheTime = 0;
@@ -1011,16 +1264,28 @@ class Cyrisia implements Plugin.PluginBase {
     return novel;
   }
 
-  private async fetchEpubBytes(
+  private async requestEpub(
     epubUrl: string,
     refererUrl: string,
-  ): Promise<{ bytes: Uint8Array } | { status: number; error: Error }> {
-    const response = await fetchApi(epubUrl, {
-      headers: {
-        Accept: 'application/epub+zip,application/octet-stream,*/*',
-        Referer: refererUrl,
-      },
-    });
+    rangeHeader?: string,
+  ): Promise<
+    | {
+        status: number;
+        headers: unknown;
+        bytes: Uint8Array;
+      }
+    | { status: number; error: Error }
+  > {
+    const headers: Record<string, string> = {
+      Accept: 'application/epub+zip,application/octet-stream,*/*',
+      'Accept-Encoding': 'identity',
+      Referer: refererUrl,
+    };
+    if (rangeHeader) {
+      headers.Range = rangeHeader;
+    }
+
+    const response = await fetchApi(epubUrl, { headers });
     const contentType = (
       getHeader(response.headers, 'content-type') || ''
     ).toLowerCase();
@@ -1087,45 +1352,18 @@ class Cyrisia implements Plugin.PluginBase {
       };
     }
 
-    const buffer = await response.arrayBuffer();
-    return { bytes: new Uint8Array(buffer) };
+    const bytes = await readResponseBytes(response);
+    return { status: response.status, headers: response.headers, bytes };
   }
 
-  private async parseEpubChapter(normalizedPath: string): Promise<string> {
-    const isBibiPath = normalizedPath.indexOf('bibi-bookshelf/') === 0;
-    const readerPath = isBibiPath
-      ? normalizedPath.replace(/^bibi-bookshelf\//, 'read/')
-      : normalizedPath;
-    const directEpubPath = isBibiPath
-      ? normalizedPath
-      : normalizedPath.replace(/^read\//, 'bibi-bookshelf/');
-
-    const readerUrl = `${this.site}${readerPath}`;
-    const directEpubUrl = `${this.site}${directEpubPath}`;
-
-    let result = await this.fetchEpubBytes(directEpubUrl, readerUrl);
-    if ('error' in result && result.status === 404 && !isBibiPath) {
-      // Fallback to resolving <meta name="book-path"> from the /read/ wrapper page.
-      const readerHtml = await this.fetchTextChecked(readerUrl);
-      const $reader = loadCheerio(readerHtml);
-      const bookPath = $reader('meta[name="book-path"]').attr('content');
-      if (bookPath && bookPath.trim()) {
-        result = await this.fetchEpubBytes(
-          this.toAbsoluteUrl(bookPath),
-          readerUrl,
-        );
-      }
-    }
-    if ('error' in result) {
-      throw result.error;
-    }
-
-    const zip = new ZipArchive(result.bytes);
-    const container = zip.readText('META-INF/container.xml') || '';
+  private async extractEpubHtmlFromArchive(
+    readText: (name: string) => Promise<string | undefined>,
+  ): Promise<string> {
+    const container = (await readText('META-INF/container.xml')) || '';
     const opfPath = loadCheerio(container, { xmlMode: true })('rootfile').attr(
       'full-path',
     );
-    const opf = opfPath ? zip.readText(opfPath) : undefined;
+    const opf = opfPath ? await readText(opfPath) : undefined;
     if (!opfPath || !opf) {
       throw new Error('Invalid EPUB: missing container or OPF manifest.');
     }
@@ -1140,36 +1378,294 @@ class Cyrisia implements Plugin.PluginBase {
       }
     });
 
-    const sections: string[] = [];
-    let chapterSize = 0;
+    const spinePaths: string[] = [];
     $opf('spine > itemref').each((_, el) => {
       const href = manifest[$opf(el).attr('idref') || ''];
       if (!href || $opf(el).attr('linear') === 'no') return;
-      const xhtml = zip.readText(resolveZipPath(opfPath, href));
-      if (!xhtml) return;
-      // Expand self-closing raw-text XHTML tags (e.g. Kobo's `<script src="../js/kobo.js"/>`)
-      // so HTML5 parsing does not swallow the rest of the document across any Cheerio version,
-      // while preserving raw UTF-8 output.
-      const normalizedXhtml = xhtml.replace(
-        /<(script|style|title|iframe|textarea)\b((?:"[^"]*"|'[^']*'|[^>"'])*)\/>/gi,
-        '<$1$2></$1>',
-      );
-      const $ = loadCheerio(normalizedXhtml);
-      $('script, style, img, svg, image').remove();
-      if (!$('body').text().trim()) return;
-      const html = ($('body').html() || '').trim();
-      if (!html) return;
+      spinePaths.push(resolveZipPath(opfPath, href));
+    });
+
+    const sections: string[] = [];
+    let chapterSize = 0;
+    for (const path of spinePaths) {
+      const xhtml = await readText(path);
+      if (!xhtml) continue;
+      const html = cleanEpubSectionHtml(xhtml);
+      if (!html) continue;
       chapterSize += html.length;
       if (chapterSize > MAX_CHAPTER_HTML) {
         throw new Error('EPUB text exceeded the reader size limit.');
       }
       sections.push(html);
-    });
+    }
 
     if (sections.length === 0) {
-      throw new Error('No readable text content found inside EPUB volume.');
+      throw new Error(
+        'This EPUB volume contains no readable text (it may be an image-only art book or fixed-layout comic).',
+      );
     }
     return sections.join('<hr />');
+  }
+
+  private async readEpubFromUrl(
+    epubUrl: string,
+    refererUrl: string,
+  ): Promise<{ html: string } | { status: number; error: Error }> {
+    // Request only the trailing 64 KB first so large image-heavy EPUBs (10–35 MB)
+    // do not exhaust Hermes RAM or bandwidth on mobile.
+    const tailRes = await this.requestEpub(
+      epubUrl,
+      refererUrl,
+      `bytes=-${RANGE_TAIL_BYTES}`,
+    );
+    if ('error' in tailRes) {
+      return tailRes;
+    }
+
+    // Server ignored Range and returned the full EPUB directly (HTTP 200).
+    if (tailRes.status === 200) {
+      const zip = new ZipArchive(tailRes.bytes);
+      return {
+        html: await this.extractEpubHtmlFromArchive(async name =>
+          zip.readText(name),
+        ),
+      };
+    }
+
+    const tailRange = parseContentRange(
+      getHeader(tailRes.headers, 'content-range'),
+    );
+    if (tailRes.status !== 206 || !tailRange) {
+      // Unexpected partial response: fall back to a full GET.
+      const fullRes = await this.requestEpub(epubUrl, refererUrl);
+      if ('error' in fullRes) return fullRes;
+      const zip = new ZipArchive(fullRes.bytes);
+      return {
+        html: await this.extractEpubHtmlFromArchive(async name =>
+          zip.readText(name),
+        ),
+      };
+    }
+
+    // Already have the entire file inside the first response.
+    if (tailRange.start === 0 && tailRange.end === tailRange.total - 1) {
+      const zip = new ZipArchive(tailRes.bytes);
+      return {
+        html: await this.extractEpubHtmlFromArchive(async name =>
+          zip.readText(name),
+        ),
+      };
+    }
+
+    // For small EPUBs (<= 2 MB), one full GET is faster than multiple range calls.
+    if (tailRange.total <= FULL_GET_THRESHOLD_BYTES) {
+      const fullRes = await this.requestEpub(epubUrl, refererUrl);
+      if ('error' in fullRes) return fullRes;
+      const zip = new ZipArchive(fullRes.bytes);
+      return {
+        html: await this.extractEpubHtmlFromArchive(async name =>
+          zip.readText(name),
+        ),
+      };
+    }
+
+    const totalSize = tailRange.total;
+    const eocd = findEocd(tailRes.bytes);
+    let cdBytes: Uint8Array;
+    if (
+      eocd.cdOffset >= tailRange.start &&
+      eocd.cdOffset + eocd.cdSize <= tailRange.end + 1
+    ) {
+      const relStart = eocd.cdOffset - tailRange.start;
+      cdBytes = tailRes.bytes.subarray(relStart, relStart + eocd.cdSize);
+    } else {
+      const cdEnd = Math.min(totalSize - 1, eocd.cdOffset + eocd.cdSize - 1);
+      const cdRes = await this.requestEpub(
+        epubUrl,
+        refererUrl,
+        `bytes=${eocd.cdOffset}-${cdEnd}`,
+      );
+      if ('error' in cdRes) return cdRes;
+      cdBytes = cdRes.bytes;
+    }
+
+    const entries = parseCentralDirectory(cdBytes, eocd.count);
+    let totalFetched = tailRes.bytes.length + cdBytes.length;
+    const chunks: { start: number; end: number; bytes: Uint8Array }[] = [];
+
+    const fetchRangeChunk = async (start: number, end: number) => {
+      const safeStart = Math.max(0, start);
+      const safeEnd = Math.min(totalSize - 1, end);
+      const size = safeEnd - safeStart + 1;
+      if (size <= 0) return null;
+      if (totalFetched + size > RANGE_MAX_TOTAL_BYTES) {
+        throw new Error('EPUB text data exceeded the download size limit.');
+      }
+      const res = await this.requestEpub(
+        epubUrl,
+        refererUrl,
+        `bytes=${safeStart}-${safeEnd}`,
+      );
+      if ('error' in res) throw res.error;
+      const rangeInfo = parseContentRange(
+        getHeader(res.headers, 'content-range'),
+      );
+      const actualStart = rangeInfo ? rangeInfo.start : safeStart;
+      const chunk = {
+        start: actualStart,
+        end: actualStart + res.bytes.length - 1,
+        bytes: res.bytes,
+      };
+      totalFetched += res.bytes.length;
+      chunks.push(chunk);
+      return chunk;
+    };
+
+    const estimateEntryEnd = (entry: ZipEntry): number =>
+      Math.min(
+        totalSize - 1,
+        entry.offset +
+          30 +
+          entry.nameLength +
+          entry.extraLength +
+          entry.compressedSize +
+          LOCAL_HEADER_SLACK_BYTES,
+      );
+
+    const findCachedEntry = (entry: ZipEntry): string | null => {
+      for (const chunk of chunks) {
+        if (entry.offset >= chunk.start && entry.offset <= chunk.end) {
+          const text = extractEntryFromSlice(chunk.bytes, chunk.start, entry);
+          if (text !== null) return text;
+        }
+      }
+      return null;
+    };
+
+    const fetchEntry = async (entry: ZipEntry): Promise<string | undefined> => {
+      const cached = findCachedEntry(entry);
+      if (cached !== null) return cached;
+      let end = estimateEntryEnd(entry);
+      let chunk = await fetchRangeChunk(entry.offset, end);
+      if (!chunk) return undefined;
+      let text = extractEntryFromSlice(chunk.bytes, chunk.start, entry);
+      if (text === null && end < totalSize - 1) {
+        // Local file header extra field exceeded slack estimate; expand once.
+        end = Math.min(totalSize - 1, end + 8192);
+        chunk = await fetchRangeChunk(entry.offset, end);
+        if (chunk) {
+          text = extractEntryFromSlice(chunk.bytes, chunk.start, entry);
+        }
+      }
+      return text === null ? undefined : text;
+    };
+
+    const readText = async (name: string): Promise<string | undefined> => {
+      const entry = lookupZipEntry(entries, name);
+      if (!entry) return undefined;
+      return fetchEntry(entry);
+    };
+
+    // Prefetch metadata and then coalesce adjacent spine XHTML ranges into few HTTP 206 calls.
+    const container = (await readText('META-INF/container.xml')) || '';
+    const opfPath = loadCheerio(container, { xmlMode: true })('rootfile').attr(
+      'full-path',
+    );
+    const opf = opfPath ? await readText(opfPath) : undefined;
+    if (!opfPath || !opf) {
+      throw new Error('Invalid EPUB: missing container or OPF manifest.');
+    }
+
+    const $opf = loadCheerio(opf, { xmlMode: true });
+    const manifest: Record<string, string> = {};
+    $opf('manifest > item').each((_, el) => {
+      const item = $opf(el);
+      const props = item.attr('properties') || '';
+      if (!/\bnav\b/.test(props)) {
+        manifest[item.attr('id') || ''] = item.attr('href') || '';
+      }
+    });
+
+    const spineEntries: ZipEntry[] = [];
+    $opf('spine > itemref').each((_, el) => {
+      const href = manifest[$opf(el).attr('idref') || ''];
+      if (!href || $opf(el).attr('linear') === 'no') return;
+      const entry = lookupZipEntry(entries, resolveZipPath(opfPath, href));
+      if (entry) spineEntries.push(entry);
+    });
+
+    // Coalesce sorted spine entries into minimal range requests.
+    const sorted = spineEntries.slice().sort((a, b) => a.offset - b.offset);
+    const ranges: { start: number; end: number }[] = [];
+    for (const entry of sorted) {
+      const start = entry.offset;
+      const end = estimateEntryEnd(entry);
+      const last = ranges[ranges.length - 1];
+      if (
+        last &&
+        start <= last.end + RANGE_COALESCE_GAP_BYTES &&
+        Math.max(last.end, end) - last.start + 1 <= RANGE_MAX_CHUNK_BYTES
+      ) {
+        if (end > last.end) last.end = end;
+      } else {
+        ranges.push({ start, end });
+      }
+    }
+    for (const range of ranges) {
+      await fetchRangeChunk(range.start, range.end);
+    }
+
+    const sections: string[] = [];
+    let chapterSize = 0;
+    for (const entry of spineEntries) {
+      const xhtml = await fetchEntry(entry);
+      if (!xhtml) continue;
+      const html = cleanEpubSectionHtml(xhtml);
+      if (!html) continue;
+      chapterSize += html.length;
+      if (chapterSize > MAX_CHAPTER_HTML) {
+        throw new Error('EPUB text exceeded the reader size limit.');
+      }
+      sections.push(html);
+    }
+
+    if (sections.length === 0) {
+      throw new Error(
+        'This EPUB volume contains no readable text (it may be an image-only art book or fixed-layout comic).',
+      );
+    }
+    return { html: sections.join('<hr />') };
+  }
+
+  private async parseEpubChapter(normalizedPath: string): Promise<string> {
+    const isBibiPath = normalizedPath.indexOf('bibi-bookshelf/') === 0;
+    const readerPath = isBibiPath
+      ? normalizedPath.replace(/^bibi-bookshelf\//, 'read/')
+      : normalizedPath;
+    const directEpubPath = isBibiPath
+      ? normalizedPath
+      : normalizedPath.replace(/^read\//, 'bibi-bookshelf/');
+
+    const readerUrl = `${this.site}${readerPath}`;
+    const directEpubUrl = `${this.site}${directEpubPath}`;
+
+    let result = await this.readEpubFromUrl(directEpubUrl, readerUrl);
+    if ('error' in result && result.status === 404 && !isBibiPath) {
+      // Fallback to resolving <meta name="book-path"> from the /read/ wrapper page.
+      const readerHtml = await this.fetchTextChecked(readerUrl);
+      const $reader = loadCheerio(readerHtml);
+      const bookPath = $reader('meta[name="book-path"]').attr('content');
+      if (bookPath && bookPath.trim()) {
+        result = await this.readEpubFromUrl(
+          this.toAbsoluteUrl(bookPath),
+          readerUrl,
+        );
+      }
+    }
+    if ('error' in result) {
+      throw result.error;
+    }
+    return result.html;
   }
 
   async parseChapter(chapterPath: string): Promise<string> {

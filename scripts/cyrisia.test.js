@@ -254,7 +254,7 @@ function makeTestEpub() {
     ],
     [
       'OEBPS/text/ch 1.xhtml',
-      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script type="text/javascript" src="../js/kobo.js"/><style type="text/css">.koboSpan{}</style></head><body><script>bad()</script><img src="../img/c1.jpg"/><p>Hello from EPUB volume 1!</p></body></html>`,
+      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script type="text/javascript" src="../js/kobo.js"/><style type="text/css">.koboSpan{}</style></head><body><script>bad()</script><img src="../img/c1.jpg"/><p class="body-text"><span class="koboSpan" id="kobo.1.1">Hello from EPUB volume 1!</span></p></body></html>`,
       true,
     ],
     [
@@ -307,7 +307,7 @@ describe('Cyrisia plugin', () => {
     assert.equal(plugin.name, 'Cyrisia');
     assert.equal(plugin.site, 'https://cyrisia.com/');
     assert.equal(plugin.icon, 'src/en/cyrisia/icon.png');
-    assert.equal(plugin.version, '1.1.0');
+    assert.equal(plugin.version, '1.2.0');
     assert.equal(plugin.filters.contentType.value, 'all');
     assert.equal(plugin.filters.contentType.options.length, 3);
     assert.equal(plugin.filters.sort.value, 'views');
@@ -595,9 +595,147 @@ describe('Cyrisia plugin', () => {
     assert.ok(html.includes('<p>Hello from EPUB volume 1!</p>'));
     assert.ok(html.includes('Chapter 2 inside EPUB — café.'));
     assert.ok(html.includes('<hr />'));
+    assert.ok(!html.includes('koboSpan'));
+    assert.ok(!html.includes('body-text'));
     assert.ok(!html.includes('<script'));
     assert.ok(!html.includes('<img'));
     assert.equal(requests.length, 1);
+  });
+
+  it('extracts large EPUBs via HTTP 206 Range requests without downloading images', async () => {
+    const bigImage = Buffer.alloc(2.4 * 1024 * 1024, 0x42).toString('latin1');
+    const epubBuf = buildTestZip([
+      [
+        'META-INF/container.xml',
+        `<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/package.opf"/></rootfiles></container>`,
+        false,
+      ],
+      [
+        'OEBPS/package.opf',
+        `<?xml version="1.0"?><package><manifest><item id="ch1" href="text/ch1.xhtml"/><item id="img1" href="img/big.bin"/></manifest><spine><itemref idref="ch1"/></spine></package>`,
+        true,
+      ],
+      ['OEBPS/img/big.bin', bigImage, false],
+      [
+        'OEBPS/text/ch1.xhtml',
+        `<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><script src="../js/kobo.js"/></head><body><p><span class="koboSpan">Range loaded cleanly!</span></p></body></html>`,
+        true,
+      ],
+    ]);
+
+    let bytesSent = 0;
+    const { plugin, requests } = await createPluginWithRoutes({
+      'https://cyrisia.com/bibi-bookshelf/Big/Vol1.epub': init => {
+        const range = init && init.headers && init.headers.Range;
+        if (!range) {
+          bytesSent += epubBuf.length;
+          return makeResponse(epubBuf, 200, 'application/epub+zip');
+        }
+        const total = epubBuf.length;
+        let start;
+        let end;
+        const suffix = range.match(/^bytes=-(\d+)$/);
+        const span = range.match(/^bytes=(\d+)-(\d+)$/);
+        if (suffix) {
+          start = Math.max(0, total - parseInt(suffix[1], 10));
+          end = total - 1;
+        } else if (span) {
+          start = parseInt(span[1], 10);
+          end = Math.min(total - 1, parseInt(span[2], 10));
+        } else {
+          return makeResponse('Bad Range', 416);
+        }
+        const slice = epubBuf.subarray(start, end + 1);
+        bytesSent += slice.length;
+        return {
+          ok: true,
+          status: 206,
+          headers: {
+            get: name => {
+              const lower = name.toLowerCase();
+              if (lower === 'content-type') return 'application/epub+zip';
+              if (lower === 'content-range') {
+                return `bytes ${start}-${end}/${total}`;
+              }
+              if (lower === 'content-length') return String(slice.length);
+              return null;
+            },
+          },
+          text: async () => slice.toString('utf8'),
+          arrayBuffer: async () =>
+            slice.buffer.slice(
+              slice.byteOffset,
+              slice.byteOffset + slice.byteLength,
+            ),
+        };
+      },
+    });
+
+    const html = await plugin.parseChapter('read/Big/Vol1.epub');
+    assert.ok(html.includes('<p>Range loaded cleanly!</p>'));
+    assert.ok(!html.includes('koboSpan'));
+    assert.ok(requests.length >= 2);
+    assert.ok(
+      bytesSent < 200 * 1024,
+      `Expected Range reader to skip 2.4 MB image, sent ${bytesSent} bytes`,
+    );
+  });
+
+  it('falls back to blob/FileReader when arrayBuffer is unavailable and detects truncated bodies', async () => {
+    const epubBuf = makeTestEpub();
+    const origFileReader = globalThis.FileReader;
+    globalThis.FileReader = class MockFileReader {
+      readAsDataURL(blob) {
+        queueMicrotask(() => {
+          this.result = `data:application/epub+zip;base64,${blob.toString('base64')}`;
+          if (this.onloadend) this.onloadend();
+        });
+      }
+    };
+    try {
+      const { plugin } = await createPluginWithRoutes({
+        'https://cyrisia.com/bibi-bookshelf/OldRN/Vol1.epub': {
+          ok: true,
+          status: 200,
+          headers: {
+            get: name =>
+              name.toLowerCase() === 'content-type'
+                ? 'application/epub+zip'
+                : null,
+          },
+          blob: async () => epubBuf,
+        },
+        'https://cyrisia.com/bibi-bookshelf/Trunc/Vol1.epub': {
+          ok: true,
+          status: 200,
+          headers: {
+            get: name => {
+              const lower = name.toLowerCase();
+              if (lower === 'content-type') return 'application/epub+zip';
+              if (lower === 'content-length') return '999999';
+              return null;
+            },
+          },
+          arrayBuffer: async () => {
+            const small = Buffer.from('PK\x03\x04short');
+            return small.buffer.slice(
+              small.byteOffset,
+              small.byteOffset + small.byteLength,
+            );
+          },
+        },
+      });
+
+      const html = await plugin.parseChapter('read/OldRN/Vol1.epub');
+      assert.ok(html.includes('Hello from EPUB volume 1!'));
+
+      await assert.rejects(
+        () => plugin.parseChapter('read/Trunc/Vol1.epub'),
+        /Incomplete EPUB download/i,
+      );
+    } finally {
+      globalThis.FileReader = origFileReader;
+    }
   });
 
   it('falls back to book-path meta on 404 and surfaces HTTP 403 JSON errors', async () => {
@@ -652,10 +790,11 @@ describe('Cyrisia plugin', () => {
     assert.ok(fs.existsSync(COMPILED_PLUGIN_PATH));
     const code = fs.readFileSync(COMPILED_PLUGIN_PATH, 'utf8');
     assert.ok(code.includes('cyrisia'));
-    assert.ok(code.includes('1.1.0'));
+    assert.ok(code.includes('1.2.0'));
     assert.ok(code.includes('api/titles'));
     assert.ok(code.includes('bibi-bookshelf'));
     assert.ok(code.includes('contentType'));
+    assert.ok(code.includes('content-range'));
     assert.ok(code.includes('@libs/fetch'));
     assert.ok(code.includes('cheerio'));
     assert.ok(code.includes('@libs/filterInputs'));
