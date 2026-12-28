@@ -10,7 +10,7 @@
     "build:full": "npm run build:compile && npm run build:manifest",
     "publish:plugins": "chmod +x ./scripts/publish-plugins.sh && ./scripts/publish-plugins.sh",
     "serve:dev": "npm run build:compile && npm run build:manifest:dev && node ./scripts/copy-legacy-plugin-path.js && npx serve",
-    "typecheck": "node scripts/typecheck-plugins.js plugins/japanese/*.ts",
+    "typecheck": "node scripts/typecheck-plugins.js plugins/*/*.ts",
     "lint": "npx eslint .",
     "lint:fix": "npx eslint . --fix",
     "format": "prettier --write \"./**/*.{js,ts}\"",

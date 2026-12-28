@@ -20,6 +20,7 @@ Pushes to `main` automatically compile, minify, generate the manifest, and publi
 
 | Plugin | Language | Site | Version | Filters | Notes |
 | --- | --- | --- | --- | --- | --- |
+| **Cyrisia** (`cyrisia`) | English | https://cyrisia.com/ | `1.0.0` | Sort by (7) | Supports Cyrisia's web novel catalog (~59k titles), fast latest updates, folded search, full metadata, ratings, `#ch-data` chapter lists, and clean HTML chapters. Binary `.epub` light novel volumes are not supported yet. |
 | **NovelUp+** (`novelup`) | 日本語 (Japanese) | https://novelup.plus/ | `1.0.0` | Genre / Category (20), Period (5) | Supports rankings, latest novels, search, paginated TOC (100 eps/page), furigana (`<ruby>`), illustrations, foreword/afterword. Detects AWS WAF challenges and prompts to open in WebView. |
 
 ## Repository Structure
