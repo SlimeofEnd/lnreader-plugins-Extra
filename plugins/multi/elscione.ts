@@ -24,12 +24,20 @@ type ZipEntry = {
   offset: number;
 };
 
+const MIRROR_ORIGIN = 'https://server.elsci.one/';
+const ORIGINAL_ORIGIN = 'https://server.elscione.com/';
+
 /** Per-entry and whole-chapter caps so a huge EPUB cannot exhaust Hermes RAM. */
 const MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
 const MAX_CHAPTER_HTML = 4 * 1024 * 1024;
 const PAGE_SIZE = 30;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_FOLDER_DEPTH = 2;
+
+const SERVERS = [
+  { label: 'server.elsci.one (mirror)', value: MIRROR_ORIGIN },
+  { label: 'server.elscione.com (original)', value: ORIGINAL_ORIGIN },
+] as const;
 
 const COLLECTIONS = [
   {
@@ -332,10 +340,33 @@ function safeDecode(value: string): string {
   }
 }
 
+function getHeader(headers: unknown, targetName: string): string | null {
+  if (!headers || typeof headers !== 'object') return null;
+  const h = headers as {
+    get?: (name: string) => string | null;
+    [key: string]: unknown;
+  };
+  if (typeof h.get === 'function') {
+    const value = h.get(targetName);
+    if (value !== null && value !== undefined) return String(value);
+  }
+  const lower = targetName.toLowerCase();
+  for (const key in h) {
+    if (
+      Object.prototype.hasOwnProperty.call(h, key) &&
+      key.toLowerCase() === lower &&
+      typeof h[key] === 'string'
+    ) {
+      return h[key] as string;
+    }
+  }
+  return null;
+}
+
 function resolveZipPath(base: string, href: string): string {
   const parts = base.split('/');
   parts.pop();
-  const segments = href.split('#')[0].split('/');
+  const segments = href.split('#')[0].split('?')[0].split('/');
   for (const segment of segments) {
     if (segment === '..') parts.pop();
     else if (segment && segment !== '.') parts.push(segment);
@@ -349,18 +380,23 @@ function isCloudflareChallenge(
   body: string,
 ): boolean {
   if (cfMitigated && /challenge/i.test(cfMitigated)) return true;
+  if (
+    /window\._cf_chl_opt\s*=|id=["'](?:cf-challenge|challenge-form)|<title[^>]*>\s*(?:Just a moment|Making sure you|Attention Required[^<]*Cloudflare)/i.test(
+      body,
+    )
+  ) {
+    return true;
+  }
   if (status === 403 || status === 503) {
-    if (
-      /cf-challenge|window\._cf_chl_opt|Just a moment|Attention Required/i.test(
-        body,
-      )
-    ) {
+    if (/cloudflare|sorry, you have been blocked/i.test(body)) {
       return true;
     }
   }
-  return /window\._cf_chl_opt\s*=|<title[^>]*>\s*(?:Just a moment|Making sure you)/i.test(
-    body,
-  );
+  return false;
+}
+
+function isAllowedOriginUrl(url: string): boolean {
+  return url.indexOf(MIRROR_ORIGIN) === 0 || url.indexOf(ORIGINAL_ORIGIN) === 0;
 }
 
 function naturalCompare(a: string, b: string): number {
@@ -371,10 +407,11 @@ class Elscione implements Plugin.PluginBase {
   id = 'elscione';
   name = 'Elscione';
   icon = 'src/multi/elscione/icon.png';
-  site = 'https://server.elsci.one/';
-  version = '1.0.0';
+  site = MIRROR_ORIGIN;
+  version = '1.1.0';
 
   private dirCache: Record<string, { at: number; items: DirEntry[] }> = {};
+  private activeOrigin = MIRROR_ORIGIN;
 
   filters = {
     collection: {
@@ -383,21 +420,55 @@ class Elscione implements Plugin.PluginBase {
       value: COLLECTIONS[0].value,
       options: [...COLLECTIONS],
     },
+    server: {
+      type: FilterTypes.Picker,
+      label: 'Server',
+      value: MIRROR_ORIGIN,
+      options: [...SERVERS],
+    },
   } satisfies Filters;
 
-  private encodeHref(rawPath: string): string {
-    const trailingSlash = /\/$/.test(rawPath.split(/[?#]/)[0]);
-    const cleaned = rawPath
-      .trim()
-      .replace(/^https?:\/\/[^/]+\/+/i, '')
-      .split(/[?#]/)[0]
-      .replace(/^\/+|\/+$/g, '');
+  private normalizeOrigin(raw?: string): string {
+    if (raw === ORIGINAL_ORIGIN || raw === MIRROR_ORIGIN) return raw;
+    return this.activeOrigin || this.site;
+  }
+
+  private encodeHref(rawPath: string, parentDirHref?: string): string {
+    const cleanRaw = rawPath.trim().split(/[?#]/)[0];
+    if (!cleanRaw || cleanRaw.indexOf('//') === 0) return '';
+    if (
+      /^[a-z][a-z0-9+.-]*:/i.test(cleanRaw) &&
+      !isAllowedOriginUrl(cleanRaw)
+    ) {
+      return '';
+    }
+
+    const trailingSlash = /\/$/.test(cleanRaw);
+    const isAbsolute =
+      isAllowedOriginUrl(cleanRaw) || cleanRaw.charAt(0) === '/';
+
+    let pathOnly = cleanRaw.replace(/^https?:\/\/[^/]+\/+/i, '');
+    if (!isAbsolute && parentDirHref) {
+      const base = parentDirHref.replace(/\/+$/, '');
+      pathOnly = `${base}/${pathOnly.replace(/^\.\//, '')}`;
+    }
+
+    const cleaned = pathOnly.replace(/^\/+|\/+$/g, '');
     if (!cleaned) return '/';
-    const encoded = cleaned
-      .split('/')
-      .map(seg => encodeURIComponent(safeDecode(seg)))
-      .join('/');
-    return `/${encoded}${trailingSlash ? '/' : ''}`;
+
+    const parts = cleaned.split('/');
+    const resolved: string[] = [];
+    for (const seg of parts) {
+      const decoded = safeDecode(seg);
+      if (!decoded || decoded === '.') continue;
+      if (decoded === '..') return '';
+      if (decoded.indexOf('\\') !== -1 || decoded.indexOf('/') !== -1) {
+        return '';
+      }
+      resolved.push(encodeURIComponent(decoded));
+    }
+    if (resolved.length === 0) return '/';
+    return `/${resolved.join('/')}${trailingSlash ? '/' : ''}`;
   }
 
   private normalizeRelativePath(rawPath: string): string {
@@ -466,7 +537,7 @@ class Elscione implements Plugin.PluginBase {
     const seen: Record<string, boolean> = {};
     for (const item of items) {
       if (!item.href) continue;
-      const href = this.encodeHref(item.href);
+      const href = this.encodeHref(item.href, parentDirHref);
       if (!this.isSafeChildHref(href, parentDirHref)) continue;
       const decodedKey = safeDecode(href);
       if (seen[decodedKey]) continue;
@@ -485,45 +556,51 @@ class Elscione implements Plugin.PluginBase {
 
   private parseHtmlDirectory(html: string, parentDirHref: string): DirEntry[] {
     const $ = loadCheerio(html);
-    let links = $(
-      '#items a[href], #items [data-href], .item a[href], .item[data-href]',
-    );
-    if (links.length === 0) {
-      links = $('a[href], [data-href]');
-    }
     const items: H5aiItem[] = [];
-    links.each((_, el) => {
+    const containers = $(
+      '#items a[href], #items [data-href], .item a[href], .item[data-href], #fallback a[href], table a[href], a[href], [data-href]',
+    );
+    containers.each((_, el) => {
       const node = $(el);
-      const href = node.attr('data-href') || node.attr('href');
-      if (!href) return;
-      if (/^[a-z][a-z0-9+.-]*:/i.test(href) && href.indexOf(this.site) !== 0) {
+      const rawHref = node.attr('data-href') || node.attr('href');
+      if (!rawHref) return;
+      const trimmed = rawHref.trim();
+      // Skip fragment links, parent sort queries (?C=N;O=D), and external hosts.
+      if (
+        !trimmed ||
+        trimmed.charAt(0) === '#' ||
+        trimmed.charAt(0) === '?' ||
+        /^(?:javascript|mailto):/i.test(trimmed)
+      ) {
         return;
       }
-      items.push({ href, size: node.attr('data-size') });
+      if (
+        /^[a-z][a-z0-9+.-]*:/i.test(trimmed) &&
+        !isAllowedOriginUrl(trimmed)
+      ) {
+        return;
+      }
+      items.push({ href: trimmed, size: node.attr('data-size') });
     });
     return this.toImmediateEntries(items, parentDirHref);
   }
 
-  private async loadDirectory(rawDirHref: string): Promise<DirEntry[]> {
-    const dirHref = this.encodeHref(
-      /\/$/.test(rawDirHref) ? rawDirHref : `${rawDirHref}/`,
-    );
-    const cached = this.dirCache[dirHref];
-    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-      return cached.items;
-    }
-
-    const referer = `${this.site}${dirHref.replace(/^\/+/, '')}`;
-    let sawChallenge = false;
-
-    // 1. Try h5ai JSON directory API first
+  private async tryJsonDirectory(
+    origin: string,
+    dirHref: string,
+    referer: string,
+  ): Promise<{
+    entries: DirEntry[] | null;
+    challenge: boolean;
+    rateLimited: boolean;
+  }> {
     try {
-      const apiRes = await fetchApi(this.site, {
+      const apiRes = await fetchApi(origin, {
         method: 'POST',
         headers: {
           Accept: 'application/json,text/plain,*/*',
           'Content-Type': 'application/json;charset=utf-8',
-          Origin: this.site.replace(/\/$/, ''),
+          Origin: origin.replace(/\/$/, ''),
           Referer: referer,
         },
         body: JSON.stringify({
@@ -531,17 +608,15 @@ class Elscione implements Plugin.PluginBase {
           items: { href: dirHref, what: 1 },
         }),
       });
-      const cfMitigated = apiRes.headers?.get
-        ? apiRes.headers.get('cf-mitigated')
-        : null;
+      const cfMitigated = getHeader(apiRes.headers, 'cf-mitigated');
       const body = await apiRes.text();
+      if (apiRes.status === 429) {
+        return { entries: null, challenge: false, rateLimited: true };
+      }
       if (isCloudflareChallenge(apiRes.status, cfMitigated, body)) {
-        sawChallenge = true;
-      } else if (apiRes.status === 429) {
-        throw new Error(
-          'Too many requests (HTTP 429). Please try again later.',
-        );
-      } else if (apiRes.ok) {
+        return { entries: null, challenge: true, rateLimited: false };
+      }
+      if (apiRes.ok) {
         let parsed: unknown = null;
         try {
           parsed = JSON.parse(body);
@@ -550,45 +625,83 @@ class Elscione implements Plugin.PluginBase {
         }
         const items = parsed ? this.extractH5aiItems(parsed) : null;
         if (items !== null) {
-          const entries = this.toImmediateEntries(items, dirHref);
-          this.dirCache[dirHref] = { at: Date.now(), items: entries };
-          return entries;
+          return {
+            entries: this.toImmediateEntries(items, dirHref),
+            challenge: false,
+            rateLimited: false,
+          };
         }
       }
-    } catch (err) {
-      if (err instanceof Error && /429/.test(err.message)) throw err;
+    } catch {
+      // Network/CORS error on POST falls back to GET HTML.
+    }
+    return { entries: null, challenge: false, rateLimited: false };
+  }
+
+  private async loadDirectory(
+    rawDirHref: string,
+    origin: string = this.site,
+  ): Promise<DirEntry[]> {
+    const baseOrigin = this.normalizeOrigin(origin);
+    const dirHref = this.encodeHref(
+      /\/$/.test(rawDirHref) ? rawDirHref : `${rawDirHref}/`,
+    );
+    const cacheKey = `${baseOrigin}${dirHref}`;
+    const cached = this.dirCache[cacheKey];
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      return cached.items;
     }
 
-    // 2. Fallback to HTML directory page
-    const pageRes = await fetchApi(referer, {
+    const pageUrl = `${baseOrigin}${dirHref.replace(/^\/+/, '')}`;
+    const preferHtml = baseOrigin === MIRROR_ORIGIN;
+    let jsonChallenge = false;
+
+    // On server.elscione.com, try the fast h5ai JSON API first.
+    // On server.elsci.one (mirror), POST / is frequently blocked by Cloudflare
+    // WAF even when GET HTML works, so try GET HTML first.
+    if (!preferHtml) {
+      const jsonResult = await this.tryJsonDirectory(
+        baseOrigin,
+        dirHref,
+        pageUrl,
+      );
+      if (jsonResult.rateLimited) {
+        throw new Error(
+          'Too many requests (HTTP 429). Please try again later.',
+        );
+      }
+      if (jsonResult.entries !== null) {
+        this.dirCache[cacheKey] = { at: Date.now(), items: jsonResult.entries };
+        return jsonResult.entries;
+      }
+      jsonChallenge = jsonResult.challenge;
+    }
+
+    const pageRes = await fetchApi(pageUrl, {
       headers: {
         Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
-        Referer: this.site,
+        Referer: baseOrigin,
       },
     });
-    const cfMitigated = pageRes.headers?.get
-      ? pageRes.headers.get('cf-mitigated')
-      : null;
+    const cfMitigated = getHeader(pageRes.headers, 'cf-mitigated');
     const html = await pageRes.text();
 
-    if (
-      sawChallenge ||
-      isCloudflareChallenge(pageRes.status, cfMitigated, html)
-    ) {
+    if (pageRes.status === 429) {
+      throw new Error('Too many requests (HTTP 429). Please try again later.');
+    }
+    if (isCloudflareChallenge(pageRes.status, cfMitigated, html)) {
+      const host = baseOrigin.replace(/^https?:\/\/|\/$/g, '');
       throw new Error(
-        'Cloudflare is blocking requests to Elscione. Please open server.elsci.one in WebView, complete verification, and retry.',
+        `Cloudflare is blocking requests to ${host}. Please open ${host} in WebView, complete verification, and retry (or switch Server in filters).`,
       );
     }
     if (pageRes.status === 403) {
       throw new Error(
-        'Access refused by Elscione (HTTP 403). Please try opening in WebView.',
+        'Access refused by Elscione (HTTP 403). Open in WebView or try switching Server in filters.',
       );
     }
     if (pageRes.status === 404) {
       throw new Error('Directory not found on Elscione (HTTP 404).');
-    }
-    if (pageRes.status === 429) {
-      throw new Error('Too many requests (HTTP 429). Please try again later.');
     }
     if (!pageRes.ok) {
       throw new Error(
@@ -597,7 +710,41 @@ class Elscione implements Plugin.PluginBase {
     }
 
     const entries = this.parseHtmlDirectory(html, dirHref);
-    this.dirCache[dirHref] = { at: Date.now(), items: entries };
+    if (entries.length > 0) {
+      this.dirCache[cacheKey] = { at: Date.now(), items: entries };
+      return entries;
+    }
+
+    // If GET returned an empty h5ai shell (JS-rendered directory), try POST JSON API.
+    if (preferHtml) {
+      const jsonResult = await this.tryJsonDirectory(
+        baseOrigin,
+        dirHref,
+        pageUrl,
+      );
+      if (jsonResult.rateLimited) {
+        throw new Error(
+          'Too many requests (HTTP 429). Please try again later.',
+        );
+      }
+      if (jsonResult.entries !== null) {
+        this.dirCache[cacheKey] = { at: Date.now(), items: jsonResult.entries };
+        return jsonResult.entries;
+      }
+      if (jsonResult.challenge) {
+        const host = baseOrigin.replace(/^https?:\/\/|\/$/g, '');
+        throw new Error(
+          `Elscione (${host}) returned an empty HTML shell and blocked the JSON API via Cloudflare. Open ${host} in WebView or switch Server in filters.`,
+        );
+      }
+    } else if (jsonChallenge) {
+      const host = baseOrigin.replace(/^https?:\/\/|\/$/g, '');
+      throw new Error(
+        `Cloudflare is blocking requests to ${host}. Please open ${host} in WebView, complete verification, and retry (or switch Server in filters).`,
+      );
+    }
+
+    this.dirCache[cacheKey] = { at: Date.now(), items: entries };
     return entries;
   }
 
@@ -616,10 +763,12 @@ class Elscione implements Plugin.PluginBase {
     pageNo: number,
     { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
-    const page = pageNo > 0 ? pageNo : 1;
+    const page = Number(pageNo) > 0 ? Number(pageNo) : 1;
     const offset = (page - 1) * PAGE_SIZE;
     const collection = filters?.collection?.value || COLLECTIONS[0].value;
-    const entries = await this.loadDirectory(collection);
+    const origin = this.normalizeOrigin(filters?.server?.value);
+    this.activeOrigin = origin;
+    const entries = await this.loadDirectory(collection, origin);
     return entries
       .filter(entry => this.isReadableNovelEntry(entry))
       .slice(offset, offset + PAGE_SIZE)
@@ -630,11 +779,11 @@ class Elscione implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    const term = searchTerm.trim();
+    const term = String(searchTerm || '').trim();
     if (!term) return [];
 
     const lower = term.toLowerCase();
-    const page = pageNo > 0 ? pageNo : 1;
+    const page = Number(pageNo) > 0 ? Number(pageNo) : 1;
     const offset = (page - 1) * PAGE_SIZE;
 
     const scored: { entry: DirEntry; score: number }[] = [];
@@ -644,7 +793,7 @@ class Elscione implements Plugin.PluginBase {
 
     for (const col of COLLECTIONS) {
       try {
-        const entries = await this.loadDirectory(col.value);
+        const entries = await this.loadDirectory(col.value, this.activeOrigin);
         succeeded += 1;
         for (const entry of entries) {
           if (!this.isReadableNovelEntry(entry)) continue;
@@ -684,8 +833,9 @@ class Elscione implements Plugin.PluginBase {
     depth: number,
     out: DirEntry[],
     nonEpubCount: { value: number },
+    origin: string,
   ): Promise<void> {
-    const entries = await this.loadDirectory(dirHref);
+    const entries = await this.loadDirectory(dirHref, origin);
     for (const entry of entries) {
       if (!entry.isFolder) {
         if (/\.epub$/i.test(entry.href)) {
@@ -699,6 +849,7 @@ class Elscione implements Plugin.PluginBase {
           depth + 1,
           out,
           nonEpubCount,
+          origin,
         );
       }
     }
@@ -707,6 +858,9 @@ class Elscione implements Plugin.PluginBase {
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const isFile = /\.epub$/i.test(novelPath.split(/[?#]/)[0]);
     const encodedHref = this.encodeHref(isFile ? novelPath : `${novelPath}/`);
+    if (!encodedHref) {
+      throw new Error(`Invalid Elscione path: ${novelPath}`);
+    }
     const relativePath = encodedHref.replace(/^\/+/, '');
     const title = this.entryNameFromHref(encodedHref);
 
@@ -738,7 +892,13 @@ class Elscione implements Plugin.PluginBase {
 
     const epubs: DirEntry[] = [];
     const nonEpubCount = { value: 0 };
-    await this.collectEpubsRecursive(encodedHref, 0, epubs, nonEpubCount);
+    await this.collectEpubsRecursive(
+      encodedHref,
+      0,
+      epubs,
+      nonEpubCount,
+      this.activeOrigin,
+    );
 
     if (epubs.length === 0 && nonEpubCount.value > 0) {
       throw new Error(
@@ -762,27 +922,28 @@ class Elscione implements Plugin.PluginBase {
       throw new Error('Only EPUB files are supported on Elscione.');
     }
 
-    const url = `${this.site}${relativePath}`;
+    const origin = this.activeOrigin;
+    const host = origin.replace(/^https?:\/\/|\/$/g, '');
+    const url = `${origin}${relativePath}`;
     const response = await fetchApi(url, {
       headers: {
         Accept: 'application/epub+zip,application/octet-stream,*/*',
-        Referer: this.site,
+        Referer: origin,
       },
     });
-    const cfMitigated = response.headers?.get
-      ? response.headers.get('cf-mitigated')
-      : null;
+    const cfMitigated = getHeader(response.headers, 'cf-mitigated');
+    const contentType = (
+      getHeader(response.headers, 'content-type') || ''
+    ).toLowerCase();
 
     if (cfMitigated && /challenge/i.test(cfMitigated)) {
       throw new Error(
-        'Cloudflare is blocking requests to Elscione. Please open server.elsci.one in WebView, complete verification, and retry.',
+        `Cloudflare is blocking requests to ${host}. Please open ${host} in WebView, complete verification, and retry.`,
       );
     }
     if (response.status === 403 || response.status === 503) {
       throw new Error(
-        'Access blocked by Elscione (HTTP ' +
-          response.status +
-          '). Please open server.elsci.one in WebView and retry.',
+        `Access blocked by Elscione (${host}, HTTP ${response.status}). Please open ${host} in WebView and retry.`,
       );
     }
     if (response.status === 404) {
@@ -790,6 +951,17 @@ class Elscione implements Plugin.PluginBase {
     }
     if (!response.ok) {
       throw new Error(`Failed to download EPUB (HTTP ${response.status}).`);
+    }
+    if (contentType.indexOf('text/html') !== -1) {
+      const text = await response.text();
+      if (isCloudflareChallenge(response.status, cfMitigated, text)) {
+        throw new Error(
+          `Cloudflare is blocking requests to ${host}. Please open ${host} in WebView, complete verification, and retry.`,
+        );
+      }
+      throw new Error(
+        `Elscione (${host}) returned an HTML page instead of an EPUB file. Please open ${host} in WebView and retry.`,
+      );
     }
 
     const buffer = await response.arrayBuffer();
@@ -839,7 +1011,7 @@ class Elscione implements Plugin.PluginBase {
   }
 
   resolveUrl = (path: string): string => {
-    return `${this.site}${this.normalizeRelativePath(path)}`;
+    return `${this.activeOrigin}${this.normalizeRelativePath(path)}`;
   };
 }
 

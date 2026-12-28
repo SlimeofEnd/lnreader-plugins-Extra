@@ -142,54 +142,53 @@ function makeResponse(body, status = 200, headers = {}) {
 }
 
 async function createPlugin(handler) {
-  const plugin = await loadPluginInstance(PLUGIN_PATH, {
+  return loadPluginInstance(PLUGIN_PATH, {
     overrides: {
       '@libs/fetch': {
         fetchApi: handler,
       },
     },
   });
-  return plugin;
 }
 
 describe('Elscione multi-language plugin', () => {
-  it('exposes expected metadata and multi-language collection filters', async () => {
+  it('exposes expected metadata, version 1.1.0, collection and server filters', async () => {
     const plugin = await createPlugin(async () => makeResponse(''));
     assert.equal(plugin.id, 'elscione');
     assert.equal(plugin.name, 'Elscione');
     assert.equal(plugin.site, 'https://server.elsci.one/');
     assert.equal(plugin.icon, 'src/multi/elscione/icon.png');
-    assert.equal(plugin.version, '1.0.0');
+    assert.equal(plugin.version, '1.1.0');
     assert.ok(plugin.filters.collection.options.length >= 5);
+    assert.equal(plugin.filters.server.options.length, 2);
   });
 
-  it('lists series folders via h5ai JSON API and caches results', async () => {
-    let calls = 0;
+  it('uses GET HTML first on mirror (server.elsci.one) and parses relative & #fallback links', async () => {
+    const calls = [];
+    const html = `
+      <div id="items">
+        <a href="..">Parent</a>
+        <a href="?C=N;O=D">Sort</a>
+      </div>
+      <div id="fallback">
+        <table>
+          <tr><td><a href="./Overlord/">Overlord</a></td></tr>
+          <tr><td><a href="86/">86</a></td></tr>
+          <tr><td><a href="https://server.elscione.com/Officially%20Translated%20Light%20Novels/Spice%20and%20Wolf/">Spice and Wolf</a></td></tr>
+          <tr><td><a href="/Officially%20Translated%20Light%20Novels/notes.pdf">notes.pdf</a></td></tr>
+        </table>
+      </div>
+    `;
     const plugin = await createPlugin(async (url, init) => {
-      calls += 1;
-      assert.equal(url, 'https://server.elsci.one/');
-      assert.equal(init.method, 'POST');
-      const req = JSON.parse(init.body);
-      assert.equal(req.action, 'get');
-      return makeResponse(
-        JSON.stringify({
-          items: [
-            { href: '/Officially%20Translated%20Light%20Novels/' },
-            { href: '/Officially%20Translated%20Light%20Novels/Overlord/' },
-            { href: '/Officially%20Translated%20Light%20Novels/86/' },
-            {
-              href: '/Officially%20Translated%20Light%20Novels/Overlord/Vol%201.epub',
-            },
-            { href: '/Officially%20Translated%20Light%20Novels/notes.pdf' },
-          ],
-        }),
-      );
+      calls.push(`${init?.method || 'GET'} ${url}`);
+      return makeResponse(html);
     });
 
     const first = await plugin.popularNovels(1, {
       showLatestNovels: false,
       filters: {
         collection: { value: '/Officially%20Translated%20Light%20Novels/' },
+        server: { value: 'https://server.elsci.one/' },
       },
     });
     assert.deepEqual(first, [
@@ -201,35 +200,74 @@ describe('Elscione multi-language plugin', () => {
         name: 'Overlord',
         path: 'Officially%20Translated%20Light%20Novels/Overlord/',
       },
+      {
+        name: 'Spice and Wolf',
+        path: 'Officially%20Translated%20Light%20Novels/Spice%20and%20Wolf/',
+      },
+    ]);
+    assert.deepEqual(calls, [
+      'GET https://server.elsci.one/Officially%20Translated%20Light%20Novels/',
     ]);
 
-    const second = await plugin.popularNovels(1, {
+    // Second call uses cache
+    await plugin.popularNovels(1, {
       showLatestNovels: false,
       filters: {
         collection: { value: '/Officially%20Translated%20Light%20Novels/' },
+        server: { value: 'https://server.elsci.one/' },
       },
     });
-    assert.equal(second.length, 2);
-    assert.equal(calls, 1);
+    assert.equal(calls.length, 1);
   });
 
-  it('falls back to HTML directory parsing when JSON API returns HTML', async () => {
+  it('uses POST h5ai JSON API first on original server and does not fail if POST hits CF but GET succeeds', async () => {
     const html = `
       <div id="items">
         <div class="item folder"><a href="/Books/Dune/">Dune</a></div>
-        <div class="item file"><a href="/Books/Standalone%20Book.epub">Standalone Book.epub</a></div>
-        <div class="item file"><a href="/Books/Ignore.cbz">Ignore.cbz</a></div>
-        <div class="item folder"><a href="/../escape/">Parent</a></div>
       </div>
     `;
     const plugin = await createPlugin(async (url, init) => {
-      if (init?.method === 'POST') return makeResponse('<html>fallback</html>');
+      if (init?.method === 'POST') {
+        return makeResponse(
+          '<html><head><title>Attention Required! | Cloudflare</title></head></html>',
+          403,
+        );
+      }
       return makeResponse(html);
     });
 
     const results = await plugin.popularNovels(1, {
       showLatestNovels: false,
-      filters: { collection: { value: '/Books/' } },
+      filters: {
+        collection: { value: '/Books/' },
+        server: { value: 'https://server.elscione.com/' },
+      },
+    });
+    assert.deepEqual(results, [{ name: 'Dune', path: 'Books/Dune/' }]);
+  });
+
+  it('falls back from empty mirror HTML shell to POST h5ai JSON API', async () => {
+    const plugin = await createPlugin(async (url, init) => {
+      if (init?.method === 'POST') {
+        return makeResponse(
+          JSON.stringify({
+            items: [
+              { href: '/Books/Dune/' },
+              { href: '/Books/Standalone%20Book.epub' },
+              { href: '/Books/Ignore.cbz' },
+            ],
+          }),
+        );
+      }
+      return makeResponse('<div id="items"></div>');
+    });
+
+    const results = await plugin.popularNovels(1, {
+      showLatestNovels: false,
+      filters: {
+        collection: { value: '/Books/' },
+        server: { value: 'https://server.elsci.one/' },
+      },
     });
     assert.deepEqual(results, [
       { name: 'Dune', path: 'Books/Dune/' },
@@ -238,38 +276,18 @@ describe('Elscione multi-language plugin', () => {
   });
 
   it('searches across collections and ranks exact/prefix matches first', async () => {
-    const plugin = await createPlugin(async (url, init) => {
-      const req = init?.body ? JSON.parse(init.body) : null;
-      const href = req?.items?.href || '';
-      if (href === '/Officially%20Translated%20Light%20Novels/') {
+    const plugin = await createPlugin(async url => {
+      if (url.includes('Officially%20Translated%20Light%20Novels')) {
         return makeResponse(
-          JSON.stringify({
-            items: [
-              {
-                href: '/Officially%20Translated%20Light%20Novels/The%20Overlord%20Guide/',
-              },
-              {
-                href: '/Officially%20Translated%20Light%20Novels/Overlord/',
-              },
-            ],
-          }),
+          '<div id="items"><a href="The%20Overlord%20Guide/">Guide</a><a href="Overlord/">Overlord</a></div>',
         );
       }
-      if (
-        href ===
-        '/%E3%83%A9%E3%82%A4%E3%83%88%E3%83%8E%E3%83%99%E3%83%AB%20-%20Officially%20Untranslated%20Light%20Novels/'
-      ) {
+      if (url.includes('Officially%20Untranslated%20Light%20Novels')) {
         return makeResponse(
-          JSON.stringify({
-            items: [
-              {
-                href: '/%E3%83%A9%E3%82%A4%E3%83%88%E3%83%8E%E3%83%99%E3%83%AB%20-%20Officially%20Untranslated%20Light%20Novels/Overlord%20JP/',
-              },
-            ],
-          }),
+          '<div id="items"><a href="Overlord%20JP/">Overlord JP</a></div>',
         );
       }
-      return makeResponse(JSON.stringify({ items: [] }));
+      return makeResponse('<div id="items"></div>');
     });
 
     assert.deepEqual(await plugin.searchNovels('  ', 1), []);
@@ -281,33 +299,14 @@ describe('Elscione multi-language plugin', () => {
   });
 
   it('recursively collects and naturally sorts EPUB volumes in parseNovel', async () => {
-    const plugin = await createPlugin(async (url, init) => {
-      const href = JSON.parse(init.body).items.href;
-      if (href === '/Officially%20Translated%20Light%20Novels/Overlord/') {
+    const plugin = await createPlugin(async url => {
+      if (url.endsWith('/Overlord/')) {
         return makeResponse(
-          JSON.stringify({
-            items: [
-              {
-                href: '/Officially%20Translated%20Light%20Novels/Overlord/Volume%2010.epub',
-              },
-              {
-                href: '/Officially%20Translated%20Light%20Novels/Overlord/Volume%202.epub',
-              },
-              {
-                href: '/Officially%20Translated%20Light%20Novels/Overlord/Extras/',
-              },
-            ],
-          }),
+          '<div id="items"><a href="Volume%2010.epub">10</a><a href="Volume%202.epub">2</a><a href="Extras/">Extras</a></div>',
         );
       }
       return makeResponse(
-        JSON.stringify({
-          items: [
-            {
-              href: '/Officially%20Translated%20Light%20Novels/Overlord/Extras/Volume%201.epub',
-            },
-          ],
-        }),
+        '<div id="items"><a href="Volume%201.epub">1</a></div>',
       );
     });
 
@@ -323,11 +322,7 @@ describe('Elscione multi-language plugin', () => {
 
   it('reports clear error when folder only has PDF/CBZ/CBR files', async () => {
     const plugin = await createPlugin(async () =>
-      makeResponse(
-        JSON.stringify({
-          items: [{ href: '/Books/NHK/book.pdf' }],
-        }),
-      ),
+      makeResponse('<div id="items"><a href="book.pdf">book.pdf</a></div>'),
     );
 
     await assert.rejects(
@@ -353,7 +348,7 @@ describe('Elscione multi-language plugin', () => {
     assert.ok(!html.includes('<img'));
   });
 
-  it('detects Cloudflare managed challenges and directs user to WebView', async () => {
+  it('detects Cloudflare challenges on both directory and HTML-returned EPUB requests', async () => {
     const plugin = await createPlugin(async () =>
       makeResponse(
         '<html><head><title>Just a moment...</title></head></html>',
@@ -368,8 +363,21 @@ describe('Elscione multi-language plugin', () => {
           showLatestNovels: false,
           filters: {
             collection: { value: '/Officially%20Translated%20Light%20Novels/' },
+            server: { value: 'https://server.elsci.one/' },
           },
         }),
+      /Cloudflare.*WebView/i,
+    );
+
+    const htmlEpubPlugin = await createPlugin(async () =>
+      makeResponse(
+        '<html><head><title>Just a moment...</title></head></html>',
+        200,
+        { 'content-type': 'text/html; charset=utf-8' },
+      ),
+    );
+    await assert.rejects(
+      () => htmlEpubPlugin.parseChapter('Books/Sample/Vol%201.epub'),
       /Cloudflare.*WebView/i,
     );
   });
@@ -378,6 +386,7 @@ describe('Elscione multi-language plugin', () => {
     assert.ok(fs.existsSync(COMPILED_PLUGIN_PATH));
     const code = fs.readFileSync(COMPILED_PLUGIN_PATH, 'utf8');
     assert.ok(code.includes('elscione'));
+    assert.ok(code.includes('1.1.0'));
     assert.ok(code.includes('@libs/fetch'));
     assert.ok(code.includes('cheerio'));
     assert.ok(code.includes('@libs/filterInputs'));
