@@ -64,6 +64,16 @@ const BOOKSHELF_DATA = [
   },
 ];
 
+const TITLES_DATA = [
+  ['Shadow Slave', 0],
+  ['Overgeared (Web Novel)', 0],
+  ['Overgeared (Comic)', 0],
+  ['Re:ZERO - Starting Life in Another World', 0],
+  ['Lord of the Mysteries', 0],
+  ['無職転生', 0],
+  ['Reborn at Boot Camp: General, Don’t Mess Around!', 0],
+];
+
 const RECENT_DATA = {
   ok: true,
   series: [
@@ -110,6 +120,15 @@ const SERIES_EPUB_HTML = `
 <body>
   <h1 class="sh-title">Mushoku Tensei</h1>
   <a href="/read/Mushoku%20Tensei/Mushoku%20Tensei%20-%20Volume%2001.epub">Vol 1</a>
+</body>
+</html>
+`;
+
+const SERIES_COMIC_HTML = `
+<html>
+<body>
+  <h1 class="sh-title">Overgeared (Comic)</h1>
+  <a class="skind skind-comic" href="/?type=comic">comic</a>
 </body>
 </html>
 `;
@@ -161,7 +180,7 @@ describe('Cyrisia plugin', () => {
     assert.equal(plugin.name, 'Cyrisia');
     assert.equal(plugin.site, 'https://cyrisia.com/');
     assert.equal(plugin.icon, 'src/en/cyrisia/icon.png');
-    assert.equal(plugin.version, '1.0.0');
+    assert.equal(plugin.version, '1.0.1');
     assert.equal(plugin.filters.sort.value, 'views');
     assert.equal(plugin.filters.sort.options.length, 7);
   });
@@ -223,21 +242,65 @@ describe('Cyrisia plugin', () => {
     assert.equal(requestedUrls.length, 1);
   });
 
-  it('searches with folded matching and ignores blank queries', async () => {
+  it('uses compact /api/titles for standalone search, supports folded, token, CJK, and skips comics/blanks', async () => {
     const { plugin, requestedUrls } = await createPluginWithRoutes({
-      'https://cyrisia.com/api/bookshelf': makeResponse(
-        JSON.stringify(BOOKSHELF_DATA),
+      'https://cyrisia.com/api/titles': makeResponse(
+        JSON.stringify(TITLES_DATA),
       ),
     });
 
     assert.deepEqual(await plugin.searchNovels('   ', 1), []);
     assert.equal(requestedUrls.length, 0);
 
-    const results = await plugin.searchNovels('re zero', 1);
+    // Folded match across punctuation
+    const reZero = await plugin.searchNovels('re zero', 1);
     assert.deepEqual(
-      results.map(n => n.name),
-      ['Re:ZERO - Web Novel'],
+      reZero.map(n => n.name),
+      ['Re:ZERO - Starting Life in Another World'],
     );
+
+    // Suffix-stripped exact match skips "(Comic)"
+    const overgeared = await plugin.searchNovels('overgeared', 1);
+    assert.deepEqual(
+      overgeared.map(n => n.name),
+      ['Overgeared (Web Novel)'],
+    );
+
+    // Multi-word out-of-order token match
+    const tokenHits = await plugin.searchNovels('mysteries lord', 1);
+    assert.deepEqual(
+      tokenHits.map(n => n.name),
+      ['Lord of the Mysteries'],
+    );
+
+    // CJK title search
+    const cjk = await plugin.searchNovels('無職', 1);
+    assert.deepEqual(
+      cjk.map(n => n.name),
+      ['無職転生'],
+    );
+
+    // Only /api/titles was fetched once across all 4 searches
+    assert.deepEqual(requestedUrls, ['https://cyrisia.com/api/titles']);
+  });
+
+  it('reuses cached bookshelf index with covers when already loaded', async () => {
+    const { plugin, requestedUrls } = await createPluginWithRoutes({
+      'https://cyrisia.com/api/bookshelf': makeResponse(
+        JSON.stringify(BOOKSHELF_DATA),
+      ),
+    });
+
+    await plugin.popularNovels(1, {
+      showLatestNovels: false,
+      filters: { sort: { value: 'views' } },
+    });
+    const hits = await plugin.searchNovels('shadow', 1);
+    assert.equal(hits[0].name, 'Shadow Slave');
+    assert.ok(
+      hits[0].cover && hits[0].cover.includes('Nightmare%20Begins.txt'),
+    );
+    assert.deepEqual(requestedUrls, ['https://cyrisia.com/api/bookshelf']);
   });
 
   it('parses series metadata and #ch-data webnovel chapters', async () => {
@@ -280,15 +343,21 @@ describe('Cyrisia plugin', () => {
     ]);
   });
 
-  it('rejects unsupported EPUB light novel volumes with a clear message', async () => {
+  it('rejects unsupported EPUB light novels and comic pages with clear messages', async () => {
     const { plugin } = await createPluginWithRoutes({
       'https://cyrisia.com/series/Mushoku%20Tensei':
         makeResponse(SERIES_EPUB_HTML),
+      'https://cyrisia.com/series/Overgeared%20(Comic)':
+        makeResponse(SERIES_COMIC_HTML),
     });
 
     await assert.rejects(
       () => plugin.parseNovel('series/Mushoku%20Tensei'),
       /EPUB.*not supported/i,
+    );
+    await assert.rejects(
+      () => plugin.parseNovel('series/Overgeared%20(Comic)'),
+      /comics.*not supported/i,
     );
   });
 
@@ -324,6 +393,8 @@ describe('Cyrisia plugin', () => {
     assert.ok(fs.existsSync(COMPILED_PLUGIN_PATH));
     const code = fs.readFileSync(COMPILED_PLUGIN_PATH, 'utf8');
     assert.ok(code.includes('cyrisia'));
+    assert.ok(code.includes('1.0.1'));
+    assert.ok(code.includes('api/titles'));
     assert.ok(code.includes('@libs/fetch'));
     assert.ok(code.includes('cheerio'));
     assert.ok(code.includes('@libs/filterInputs'));

@@ -20,7 +20,7 @@ Pushes to `main` automatically compile, minify, generate the manifest, and publi
 
 | Plugin | Language | Site | Version | Filters | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **Cyrisia** (`cyrisia`) | English | https://cyrisia.com/ | `1.0.0` | Sort by (7) | Supports Cyrisia's web novel catalog (~59k titles), fast latest updates, folded search, full metadata, ratings, `#ch-data` chapter lists, and clean HTML chapters. Binary `.epub` light novel volumes are not supported yet. |
+| **Cyrisia** (`cyrisia`) | English | https://cyrisia.com/ | `1.0.1` | Sort by (7) | Supports Cyrisia's web novel catalog (~59k titles), fast latest updates, compact `/api/titles` search (folded + multi-word + CJK), full metadata, ratings, `#ch-data` chapter lists, and clean HTML chapters. Binary `.epub` light novels and `.cbz` comics are not supported yet. |
 | **Elscione** (`elscione`) | Multi | https://server.elsci.one/ | `1.0.0` | Collection (5) | Multi-language h5ai server (EN/JP/Multi collections). Lists series folders, recursively finds `.epub` volumes, and extracts EPUB text chapters in pure JS (Hermes-safe). Detects Cloudflare challenges and prompts to open in WebView. PDF/CBZ/CBR files are skipped. |
 | **NovelUp+** (`novelup`) | 日本語 (Japanese) | https://novelup.plus/ | `1.0.0` | Genre / Category (20), Period (5) | Supports rankings, latest novels, search, paginated TOC (100 eps/page), furigana (`<ruby>`), illustrations, foreword/afterword. Detects AWS WAF challenges and prompts to open in WebView. |
 

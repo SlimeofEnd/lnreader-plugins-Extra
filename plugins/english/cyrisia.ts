@@ -16,6 +16,15 @@ type BookshelfItem = {
   favorites?: number;
 };
 
+type IndexedItem = {
+  name: string;
+  lower: string;
+  folded: string;
+  coverFile?: string;
+  views: number;
+  order: number;
+};
+
 type RecentResponse = {
   ok?: boolean;
   series?: {
@@ -34,7 +43,7 @@ const PAGE_SIZE = 24;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 const HEADERS = {
-  Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
+  Accept: 'application/json,text/html;q=0.9,*/*;q=0.8',
 };
 
 const MONTHS: Record<string, string> = {
@@ -52,6 +61,11 @@ const MONTHS: Record<string, string> = {
   dec: '12',
 };
 
+const SUFFIX_RE = /\s*\((?:light novel|web novel|comic|manga)\)\s*$/i;
+const COMIC_SUFFIX_RE = /\s*\((?:comic|manga)\)\s*$/i;
+const COMBINING_MARKS_RE = /[\u0300-\u036f]/g;
+const NON_WORD_RE = /[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g;
+
 function safeDecode(segment: string): string {
   try {
     return decodeURIComponent(segment);
@@ -60,8 +74,29 @@ function safeDecode(segment: string): string {
   }
 }
 
-function foldQuery(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+function foldTitle(value: string): string {
+  let text = String(value || '').toLowerCase();
+  if (typeof text.normalize === 'function') {
+    try {
+      text = text.normalize('NFKD').replace(COMBINING_MARKS_RE, '');
+    } catch {
+      // Older Hermes runtimes may not support NFKD normalization.
+    }
+  }
+  return text.replace(NON_WORD_RE, '');
+}
+
+function tokenize(value: string): string[] {
+  const parts = String(value || '')
+    .toLowerCase()
+    .split(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/);
+  const tokens: string[] = [];
+  for (const part of parts) {
+    if (part.length > 0) {
+      tokens.push(part);
+    }
+  }
+  return tokens;
 }
 
 function parseReleaseDate(raw?: string): string | null {
@@ -84,10 +119,16 @@ class Cyrisia implements Plugin.PluginBase {
   name = 'Cyrisia';
   icon = 'src/en/cyrisia/icon.png';
   site = 'https://cyrisia.com/';
-  version = '1.0.0';
+  version = '1.0.1';
 
   private bookshelfCache: BookshelfItem[] | null = null;
   private bookshelfCacheTime = 0;
+  private bookshelfPromise: Promise<BookshelfItem[]> | null = null;
+  private bookshelfIndex: IndexedItem[] | null = null;
+
+  private titlesIndex: IndexedItem[] | null = null;
+  private titlesCacheTime = 0;
+  private titlesPromise: Promise<IndexedItem[]> | null = null;
 
   filters = {
     sort: {
@@ -158,28 +199,108 @@ class Cyrisia implements Plugin.PluginBase {
     if (this.bookshelfCache && now - this.bookshelfCacheTime < CACHE_TTL_MS) {
       return this.bookshelfCache;
     }
+    if (this.bookshelfPromise) {
+      return this.bookshelfPromise;
+    }
 
-    const text = await this.fetchTextChecked(`${this.site}api/bookshelf`);
-    let parsed: unknown;
+    const request = (async () => {
+      const text = await this.fetchTextChecked(`${this.site}api/bookshelf`);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error('Invalid JSON response from Cyrisia catalog API.');
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error('Unexpected response format from Cyrisia catalog API.');
+      }
+
+      const novels = (parsed as BookshelfItem[]).filter(
+        item =>
+          item &&
+          typeof item.name === 'string' &&
+          item.name.trim().length > 0 &&
+          item.kind === 'webnovel',
+      );
+      this.bookshelfCache = novels;
+      this.bookshelfCacheTime = Date.now();
+      this.bookshelfIndex = novels.map((item, idx) => ({
+        name: item.name,
+        lower: item.name.toLowerCase(),
+        folded: foldTitle(item.name.replace(SUFFIX_RE, '')),
+        coverFile:
+          item.epubs && item.epubs.length > 0 ? item.epubs[0] : undefined,
+        views: item.views || 0,
+        order: idx,
+      }));
+      return novels;
+    })();
+
+    this.bookshelfPromise = request;
     try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error('Invalid JSON response from Cyrisia catalog API.');
+      return await request;
+    } finally {
+      this.bookshelfPromise = null;
     }
-    if (!Array.isArray(parsed)) {
-      throw new Error('Unexpected response format from Cyrisia catalog API.');
+  }
+
+  private async getSearchIndex(): Promise<IndexedItem[]> {
+    const now = Date.now();
+    if (this.bookshelfIndex && now - this.bookshelfCacheTime < CACHE_TTL_MS) {
+      return this.bookshelfIndex;
+    }
+    if (this.titlesIndex && now - this.titlesCacheTime < CACHE_TTL_MS) {
+      return this.titlesIndex;
+    }
+    if (this.titlesPromise) {
+      return this.titlesPromise;
     }
 
-    const novels = (parsed as BookshelfItem[]).filter(
-      item =>
-        item &&
-        typeof item.name === 'string' &&
-        item.name.trim().length > 0 &&
-        item.kind === 'webnovel',
-    );
-    this.bookshelfCache = novels;
-    this.bookshelfCacheTime = now;
-    return novels;
+    const request = (async () => {
+      // Use the compact /api/titles endpoint (~3.7x smaller than /api/bookshelf)
+      // — the same endpoint Cyrisia's own navbar search uses.
+      const text = await this.fetchTextChecked(`${this.site}api/titles`);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error('Invalid JSON response from Cyrisia search API.');
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error('Unexpected response format from Cyrisia search API.');
+      }
+
+      const indexed: IndexedItem[] = [];
+      for (let i = 0; i < parsed.length; i += 1) {
+        const entry = parsed[i];
+        const rawName = Array.isArray(entry)
+          ? entry[0]
+          : entry && typeof entry === 'object'
+            ? (entry as { name?: unknown }).name
+            : null;
+        if (typeof rawName !== 'string') continue;
+        const name = rawName.trim();
+        if (!name || COMIC_SUFFIX_RE.test(name)) continue;
+        indexed.push({
+          name,
+          lower: name.toLowerCase(),
+          folded: foldTitle(name.replace(SUFFIX_RE, '')),
+          views: 0,
+          order: i,
+        });
+      }
+
+      this.titlesIndex = indexed;
+      this.titlesCacheTime = Date.now();
+      return indexed;
+    })();
+
+    this.titlesPromise = request;
+    try {
+      return await request;
+    } finally {
+      this.titlesPromise = null;
+    }
   }
 
   private toNovelItem(item: BookshelfItem): Plugin.NovelItem {
@@ -224,7 +345,7 @@ class Cyrisia implements Plugin.PluginBase {
       filters,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
-    const page = pageNo > 0 ? pageNo : 1;
+    const page = Number(pageNo) > 0 ? Number(pageNo) : 1;
     const offset = (page - 1) * PAGE_SIZE;
 
     if (showLatestNovels) {
@@ -269,37 +390,44 @@ class Cyrisia implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    const rawTerm = searchTerm.trim();
+    const rawTerm = String(searchTerm || '').trim();
     if (!rawTerm) return [];
 
-    const page = pageNo > 0 ? pageNo : 1;
+    const page = Number(pageNo) > 0 ? Number(pageNo) : 1;
     const offset = (page - 1) * PAGE_SIZE;
     const lowerTerm = rawTerm.toLowerCase();
-    const foldedTerm = foldQuery(rawTerm);
+    const foldedTerm = foldTitle(rawTerm.replace(SUFFIX_RE, ''));
+    const tokens = tokenize(rawTerm);
 
-    const items = await this.getWebNovels();
-    const scored: { item: BookshelfItem; score: number }[] = [];
+    const index = await this.getSearchIndex();
+    const scored: { item: IndexedItem; score: number }[] = [];
 
-    for (const item of items) {
-      const lowerName = item.name.toLowerCase();
-      const foldedName = foldQuery(item.name);
-
+    for (const item of index) {
       let score = 0;
       if (
-        lowerName === lowerTerm ||
-        (foldedTerm && foldedName === foldedTerm)
+        item.lower === lowerTerm ||
+        (foldedTerm.length >= 2 && item.folded === foldedTerm)
+      ) {
+        score = 4;
+      } else if (
+        item.lower.indexOf(lowerTerm) === 0 ||
+        (foldedTerm.length >= 2 && item.folded.indexOf(foldedTerm) === 0)
       ) {
         score = 3;
       } else if (
-        lowerName.indexOf(lowerTerm) === 0 ||
-        (foldedTerm && foldedName.indexOf(foldedTerm) === 0)
+        item.lower.indexOf(lowerTerm) !== -1 ||
+        (foldedTerm.length >= 2 && item.folded.indexOf(foldedTerm) !== -1)
       ) {
         score = 2;
-      } else if (
-        lowerName.indexOf(lowerTerm) !== -1 ||
-        (foldedTerm && foldedName.indexOf(foldedTerm) !== -1)
-      ) {
-        score = 1;
+      } else if (tokens.length >= 2) {
+        let allMatch = true;
+        for (const token of tokens) {
+          if (item.lower.indexOf(token) === -1) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) score = 1;
       }
 
       if (score > 0) {
@@ -309,12 +437,21 @@ class Cyrisia implements Plugin.PluginBase {
 
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      return (b.item.views || 0) - (a.item.views || 0);
+      if (b.item.views !== a.item.views) return b.item.views - a.item.views;
+      return a.item.order - b.item.order;
     });
 
-    return scored
-      .slice(offset, offset + PAGE_SIZE)
-      .map(entry => this.toNovelItem(entry.item));
+    return scored.slice(offset, offset + PAGE_SIZE).map(entry => {
+      const novel: Plugin.NovelItem = {
+        name: entry.item.name,
+        path: `series/${encodeURIComponent(entry.item.name)}`,
+      };
+      const cover = this.buildCoverUrl(entry.item.name, entry.item.coverFile);
+      if (cover) {
+        novel.cover = cover;
+      }
+      return novel;
+    });
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
@@ -415,6 +552,15 @@ class Cyrisia implements Plugin.PluginBase {
             'Cyrisia EPUB light novel volumes are not supported yet; only web novels (.txt chapters) can be read in LNReader.',
           );
         }
+        if (
+          rows.length > 0 &&
+          typeof rows[0][0] === 'string' &&
+          /\.(cbz|cbr)$/i.test(rows[0][0])
+        ) {
+          throw new Error(
+            'Cyrisia comics (.cbz/.cbr) are not supported in LNReader; try the web novel version if available.',
+          );
+        }
         rows.forEach((row, index) => {
           const file = row && row[0];
           if (!file || !/\.txt$/i.test(file)) return;
@@ -437,6 +583,14 @@ class Cyrisia implements Plugin.PluginBase {
       if (hasEpubLinks) {
         throw new Error(
           'Cyrisia EPUB light novel volumes are not supported yet; only web novels (.txt chapters) can be read in LNReader.',
+        );
+      }
+      const hasComicLinks =
+        $('a[href*="/read/"][href$=".cbz"], a[href*="/read/"][href$=".cbr"]')
+          .length > 0 || $('.skind-comic').length > 0;
+      if (hasComicLinks) {
+        throw new Error(
+          'Cyrisia comics (.cbz/.cbr) are not supported in LNReader; try the web novel version if available.',
         );
       }
       const seenPaths: Record<string, boolean> = {};
