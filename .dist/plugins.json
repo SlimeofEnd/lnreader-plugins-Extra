@@ -1,0 +1,11 @@
+[
+	{
+		"id": "novelup",
+		"name": "NovelUp+",
+		"site": "https://novelup.plus/",
+		"lang": "日本語",
+		"version": "1.1.0",
+		"url": "https://raw.githubusercontent.com/SlimeofEnd/lnreader-plugins-Extra/plugins/v3.0.0/.js/src/plugins/japanese/novelup.js",
+		"iconUrl": "https://raw.githubusercontent.com/SlimeofEnd/lnreader-plugins-Extra/plugins/v3.0.0/public/static/src/jp/novelup/icon.png"
+	}
+]
