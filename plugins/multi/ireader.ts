@@ -1,6 +1,7 @@
 import { fetchApi } from '@libs/fetch';
 import { FilterTypes, Filters } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import { storage } from '@libs/storage';
 import { Plugin } from '@/types/plugin';
 
 const DEFAULT_REPO_URL =
@@ -8,6 +9,11 @@ const DEFAULT_REPO_URL =
 const GITHUB_REPO_URL = 'https://github.com/IReaderorg/IReader-extensions';
 const PAGE_SIZE = 24;
 const CACHE_TTL_MS = 5 * 60 * 1000;
+
+const STORAGE_CUSTOM_REPOS = 'custom_repos_v1';
+const STORAGE_REPO_MODE = 'repo_mode_v1';
+const STORAGE_SAVE_ENABLED = 'save_entries_enabled_v1';
+const STORAGE_SAVED_ENTRIES = 'saved_entries_v1';
 
 const HEADERS = {
   Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
@@ -42,12 +48,55 @@ type IReaderExtension = {
   assetsDir?: string;
 };
 
+type NormalizedRepo = {
+  baseUrl: string;
+  indexUrl: string;
+};
+
 type CachedIReaderRepo = {
   fetchedAt: number;
   items: IReaderExtension[];
 };
 
+type SavedEntry = {
+  key: string;
+  repo: string;
+  savedAt: string;
+  ext: IReaderExtension;
+};
+
 const repoCache: Record<string, CachedIReaderRepo> = {};
+
+function safeStorageGet<T>(key: string): T | undefined {
+  try {
+    if (storage && typeof storage.get === 'function') {
+      return storage.get(key) as T | undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function safeStorageSet<T>(key: string, value: T): void {
+  try {
+    if (storage && typeof storage.set === 'function') {
+      storage.set(key, value);
+    }
+  } catch {
+    // Ignore storage write failures on constrained runtimes.
+  }
+}
+
+function safeStorageDelete(key: string): void {
+  try {
+    if (storage && typeof storage.delete === 'function') {
+      storage.delete(key);
+    }
+  } catch {
+    // Ignore storage delete failures.
+  }
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -57,10 +106,148 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function parseRepoInput(raw: string): NormalizedRepo | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
+  const clean = trimmed.replace(/[?#].*$/, '');
+  if (/\/index(?:\.min)?\.json$/i.test(clean)) {
+    const slash = clean.lastIndexOf('/');
+    const baseUrl = clean.slice(0, slash + 1);
+    return { baseUrl, indexUrl: clean };
+  }
+  const baseUrl = clean.charAt(clean.length - 1) === '/' ? clean : clean + '/';
+  return { baseUrl, indexUrl: baseUrl + 'index.json' };
+}
+
+function splitRepoInputs(raw: string): string[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return [];
+  }
+  return trimmed
+    .split(/[\s,;]+/)
+    .map(part => part.trim())
+    .filter(Boolean);
+}
+
 function normalizeRepoUrl(url: string): string {
-  const trimmed = (url || DEFAULT_REPO_URL).trim();
-  const base = trimmed || DEFAULT_REPO_URL;
-  return base.charAt(base.length - 1) === '/' ? base : base + '/';
+  const parsed = parseRepoInput(url);
+  return parsed ? parsed.baseUrl : DEFAULT_REPO_URL;
+}
+
+function getDefaultRepo(): NormalizedRepo {
+  return {
+    baseUrl: DEFAULT_REPO_URL,
+    indexUrl: DEFAULT_REPO_URL + 'index.json',
+  };
+}
+
+function getSavedRepos(): NormalizedRepo[] {
+  const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const result: NormalizedRepo[] = [];
+  const seen: Record<string, boolean> = {};
+  for (const item of raw) {
+    let parsed: NormalizedRepo | null = null;
+    if (typeof item === 'string') {
+      parsed = parseRepoInput(item);
+    } else if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as { indexUrl?: unknown }).indexUrl === 'string'
+    ) {
+      parsed = parseRepoInput((item as { indexUrl: string }).indexUrl);
+    } else if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as { baseUrl?: unknown }).baseUrl === 'string'
+    ) {
+      parsed = parseRepoInput((item as { baseUrl: string }).baseUrl);
+    }
+    if (parsed && !seen[parsed.baseUrl]) {
+      seen[parsed.baseUrl] = true;
+      result.push(parsed);
+    }
+  }
+  return result;
+}
+
+function saveRepos(repos: NormalizedRepo[]): void {
+  safeStorageSet(STORAGE_CUSTOM_REPOS, repos);
+}
+
+function getRepoIndexUrl(
+  repoUrl: string,
+  savedRepos: NormalizedRepo[],
+): string {
+  const base = normalizeRepoUrl(repoUrl);
+  for (const r of savedRepos) {
+    if (r.baseUrl === base) {
+      return r.indexUrl;
+    }
+  }
+  const parsed = parseRepoInput(repoUrl);
+  return parsed ? parsed.indexUrl : DEFAULT_REPO_URL + 'index.json';
+}
+
+function getActiveRepos(mode: string): NormalizedRepo[] {
+  const saved = getSavedRepos();
+  if (mode === 'saved') {
+    return saved;
+  }
+  const list: NormalizedRepo[] = [];
+  const seen: Record<string, boolean> = {};
+  const def = getDefaultRepo();
+  for (const r of saved) {
+    if (!seen[r.baseUrl]) {
+      seen[r.baseUrl] = true;
+      list.push(r);
+    }
+  }
+  if (!seen[def.baseUrl]) {
+    list.push(def);
+  }
+  return list;
+}
+
+function getSavedEntries(): Record<string, SavedEntry> {
+  const raw = safeStorageGet<unknown>(STORAGE_SAVED_ENTRIES);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, SavedEntry>;
+  }
+  return {};
+}
+
+function buildEntryKey(repoUrl: string, pkg: string): string {
+  return repoUrl + '|' + pkg;
+}
+
+function saveEntry(repoUrl: string, ext: IReaderExtension): void {
+  const pkg = (ext.pkg || '').trim();
+  if (!pkg) {
+    return;
+  }
+  const key = buildEntryKey(repoUrl, pkg);
+  const all = getSavedEntries();
+  all[key] = {
+    key,
+    repo: repoUrl,
+    savedAt: new Date().toISOString(),
+    ext,
+  };
+  safeStorageSet(STORAGE_SAVED_ENTRIES, all);
+}
+
+function clearSavedEntries(): void {
+  safeStorageDelete(STORAGE_SAVED_ENTRIES);
+}
+
+function isSaveEnabled(): boolean {
+  return safeStorageGet<unknown>(STORAGE_SAVE_ENABLED) === true;
 }
 
 function isSafeFilename(value: string): boolean {
@@ -92,6 +279,28 @@ function readFilterValue(
   return fallback;
 }
 
+function readBoolFilter(
+  filters: Record<string, unknown> | undefined,
+  key: string,
+  fallback: boolean,
+): boolean {
+  if (!filters || !Object.prototype.hasOwnProperty.call(filters, key)) {
+    return fallback;
+  }
+  const entry = filters[key];
+  if (typeof entry === 'boolean') {
+    return entry;
+  }
+  if (
+    entry &&
+    typeof entry === 'object' &&
+    typeof (entry as { value?: unknown }).value === 'boolean'
+  ) {
+    return (entry as { value: boolean }).value;
+  }
+  return fallback;
+}
+
 function isChallengeBody(status: number, body: string): boolean {
   if (status === 403 || status === 429 || status === 503) {
     if (
@@ -112,29 +321,30 @@ async function safeReadText(res: Response): Promise<string> {
   throw new Error('Response body cannot be read as text in this runtime.');
 }
 
-async function getRepoExtensions(repoUrl: string): Promise<IReaderExtension[]> {
-  const normalized = normalizeRepoUrl(repoUrl);
-  const cached = repoCache[normalized];
+async function getRepoExtensions(
+  repo: NormalizedRepo,
+  bypassCache?: boolean,
+): Promise<IReaderExtension[]> {
+  const cached = repoCache[repo.indexUrl];
   const now = Date.now();
-  if (cached && now - cached.fetchedAt < CACHE_TTL_MS) {
+  if (!bypassCache && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
     return cached.items;
   }
-  const url = normalized + 'index.json';
-  const res = await fetchApi(url, { headers: HEADERS });
+  const res = await fetchApi(repo.indexUrl, { headers: HEADERS });
   const body = await safeReadText(res);
   if (isChallengeBody(res.status, body)) {
     throw new Error(
       'IReader repository blocked automated access (HTTP ' +
         res.status +
         ' challenge). Open ' +
-        url +
+        repo.indexUrl +
         ' in WebView to verify.',
     );
   }
   if (!res.ok) {
     throw new Error(
       'Failed to fetch IReader repository ' +
-        url +
+        repo.indexUrl +
         ' (HTTP ' +
         res.status +
         ').',
@@ -145,14 +355,16 @@ async function getRepoExtensions(repoUrl: string): Promise<IReaderExtension[]> {
     parsed = JSON.parse(body);
   } catch {
     throw new Error(
-      'IReader repository returned invalid JSON from ' + url + '.',
+      'IReader repository returned invalid JSON from ' + repo.indexUrl + '.',
     );
   }
   if (!Array.isArray(parsed)) {
-    throw new Error('IReader repository index.json is not an array.');
+    throw new Error(
+      'IReader repository index.json is not an array (' + repo.indexUrl + ').',
+    );
   }
   const items = parsed as IReaderExtension[];
-  repoCache[normalized] = { fetchedAt: now, items };
+  repoCache[repo.indexUrl] = { fetchedAt: now, items };
   return items;
 }
 
@@ -225,23 +437,30 @@ function findByPkg(
   return undefined;
 }
 
-function sortExtensions(
-  items: IReaderExtension[],
+type RepoExtRecord = {
+  repo: string;
+  ext: IReaderExtension;
+  isCustom: boolean;
+  isSaved?: boolean;
+};
+
+function sortRecords(
+  records: RepoExtRecord[],
   sortBy: string,
-): IReaderExtension[] {
-  const copy = items.slice();
+): RepoExtRecord[] {
+  const copy = records.slice();
   copy.sort(function (a, b) {
     if (sortBy === 'code') {
-      const diff = (b.code || 0) - (a.code || 0);
+      const diff = (b.ext.code || 0) - (a.ext.code || 0);
       if (diff !== 0) return diff;
     } else if (sortBy === 'lang') {
-      const la = (a.lang || '').toLowerCase();
-      const lb = (b.lang || '').toLowerCase();
+      const la = (a.ext.lang || '').toLowerCase();
+      const lb = (b.ext.lang || '').toLowerCase();
       if (la < lb) return -1;
       if (la > lb) return 1;
     }
-    const na = (a.name || a.pkg || '').toLowerCase();
-    const nb = (b.name || b.pkg || '').toLowerCase();
+    const na = (a.ext.name || a.ext.pkg || '').toLowerCase();
+    const nb = (b.ext.name || b.ext.pkg || '').toLowerCase();
     if (na < nb) return -1;
     if (na > nb) return 1;
     return 0;
@@ -249,15 +468,18 @@ function sortExtensions(
   return copy;
 }
 
-function toNovelItem(repoUrl: string, ext: IReaderExtension): Plugin.NovelItem {
+function toNovelItem(rec: RepoExtRecord): Plugin.NovelItem {
+  const ext = rec.ext;
   const pkg = (ext.pkg || '').trim();
   const lang = (ext.lang || '').toUpperCase();
   const nsfwTag = ext.nsfw ? ' [NSFW]' : '';
   const langTag = lang ? ' [' + lang + ']' : '';
+  const customTag = rec.isCustom ? ' [CUSTOM]' : '';
+  const savedTag = rec.isSaved ? ' [SAVED]' : '';
   return {
-    name: (ext.name || pkg) + langTag + nsfwTag,
-    path: encodeItemPath(repoUrl, pkg),
-    cover: buildIconUrl(repoUrl, ext.apk) || undefined,
+    name: (ext.name || pkg) + langTag + nsfwTag + customTag + savedTag,
+    path: encodeItemPath(rec.repo, pkg),
+    cover: buildIconUrl(rec.repo, ext.apk) || undefined,
   };
 }
 
@@ -266,9 +488,35 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   name = 'IReader Repo Directory';
   icon = 'src/multi/ireader/icon.png';
   site = GITHUB_REPO_URL;
-  version = '1.0.0';
+  version = '1.1.0';
 
   filters = {
+    customRepo: {
+      type: FilterTypes.TextInput,
+      label: 'Add / Custom Repo URL(s) (saved privately)',
+      value: '',
+    },
+    repoAction: {
+      type: FilterTypes.Picker,
+      label: 'Manage Repositories',
+      value: 'use',
+      options: [
+        { label: 'Use Default + Saved Repos', value: 'use' },
+        { label: 'Use Saved Repos Only', value: 'saved' },
+        { label: 'Remove Entered Repo URL(s)', value: 'remove' },
+        { label: 'Clear All Saved Repos', value: 'clear' },
+        { label: 'Clear Private Saved Entries', value: 'clearSaved' },
+      ],
+    },
+    view: {
+      type: FilterTypes.Picker,
+      label: 'View',
+      value: 'all',
+      options: [
+        { label: 'All Repository Extensions', value: 'all' },
+        { label: 'Private Saved (Metadata Only)', value: 'saved' },
+      ],
+    },
     lang: {
       type: FilterTypes.Picker,
       label: 'Language',
@@ -309,7 +557,99 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
         { label: 'Language', value: 'lang' },
       ],
     },
+    saveEntries: {
+      type: FilterTypes.Switch,
+      label: 'Save Viewed Entries Privately (metadata only)',
+      value: false,
+    },
   } satisfies Filters;
+
+  private async handleRepoAction(
+    rawCustomRepo: string,
+    repoAction: string,
+  ): Promise<string> {
+    if (repoAction === 'clearSaved') {
+      clearSavedEntries();
+      return safeStorageGet<string>(STORAGE_REPO_MODE) || 'use';
+    }
+    if (repoAction === 'clear') {
+      saveRepos([]);
+      safeStorageSet(STORAGE_REPO_MODE, 'use');
+      return 'use';
+    }
+    const tokens = splitRepoInputs(rawCustomRepo);
+    if (repoAction === 'remove') {
+      if (tokens.length === 0) {
+        throw new Error(
+          'Enter the repository URL to remove in "Add / Custom Repo URL(s)".',
+        );
+      }
+      const toRemove: Record<string, boolean> = {};
+      for (const tok of tokens) {
+        const parsed = parseRepoInput(tok);
+        if (parsed) {
+          toRemove[parsed.baseUrl] = true;
+        }
+      }
+      const remaining = getSavedRepos().filter(r => !toRemove[r.baseUrl]);
+      saveRepos(remaining);
+      return remaining.length > 0
+        ? safeStorageGet<string>(STORAGE_REPO_MODE) || 'use'
+        : 'use';
+    }
+
+    if (tokens.length > 0) {
+      const existing = getSavedRepos();
+      const byBase: Record<string, NormalizedRepo> = {};
+      for (const r of existing) {
+        byBase[r.baseUrl] = r;
+      }
+      const updated = existing.slice();
+      for (const tok of tokens) {
+        const parsed = parseRepoInput(tok);
+        if (!parsed) {
+          throw new Error(
+            'Invalid IReader repository URL "' +
+              tok +
+              '". Use an https:// URL pointing to the repov2 folder or index.json.',
+          );
+        }
+        // Validate the newly entered repo immediately before saving it privately.
+        await getRepoExtensions(parsed, true);
+        if (!byBase[parsed.baseUrl]) {
+          byBase[parsed.baseUrl] = parsed;
+          updated.unshift(parsed);
+        } else {
+          byBase[parsed.baseUrl].indexUrl = parsed.indexUrl;
+        }
+      }
+      saveRepos(updated);
+    }
+
+    const mode = repoAction === 'saved' ? 'saved' : 'use';
+    safeStorageSet(STORAGE_REPO_MODE, mode);
+    return mode;
+  }
+
+  private matchesFilters(
+    ext: IReaderExtension,
+    langFilter: string,
+    nsfwFilter: string,
+  ): boolean {
+    if (!(ext.pkg || '').trim()) {
+      return false;
+    }
+    if (langFilter !== 'any' && (ext.lang || '').toLowerCase() !== langFilter) {
+      return false;
+    }
+    if (nsfwFilter === 'sfw' && ext.nsfw) {
+      return false;
+    }
+    if (nsfwFilter === 'nsfw' && !ext.nsfw) {
+      return false;
+    }
+    return true;
+  }
 
   async popularNovels(
     pageNo: number,
@@ -320,40 +660,89 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       options && options.filters
         ? (options.filters as unknown as Record<string, unknown>)
         : undefined;
+    const customRepoRaw = readFilterValue(rawFilters, 'customRepo', '');
+    const repoAction = readFilterValue(rawFilters, 'repoAction', 'use');
+    const view = readFilterValue(rawFilters, 'view', 'all');
     const langFilter = readFilterValue(rawFilters, 'lang', 'any').toLowerCase();
     const nsfwFilter = readFilterValue(rawFilters, 'nsfw', 'all').toLowerCase();
     const sortBy =
       options && options.showLatestNovels
         ? 'code'
         : readFilterValue(rawFilters, 'sort', 'name');
-    const repoUrl = normalizeRepoUrl(DEFAULT_REPO_URL);
-    const items = await getRepoExtensions(repoUrl);
-
-    const filtered: IReaderExtension[] = [];
-    for (const ext of items) {
-      if (!(ext.pkg || '').trim()) {
-        continue;
-      }
-      if (
-        langFilter !== 'any' &&
-        (ext.lang || '').toLowerCase() !== langFilter
-      ) {
-        continue;
-      }
-      if (nsfwFilter === 'sfw' && ext.nsfw) {
-        continue;
-      }
-      if (nsfwFilter === 'nsfw' && !ext.nsfw) {
-        continue;
-      }
-      filtered.push(ext);
+    if (
+      rawFilters &&
+      Object.prototype.hasOwnProperty.call(rawFilters, 'saveEntries')
+    ) {
+      safeStorageSet(
+        STORAGE_SAVE_ENABLED,
+        readBoolFilter(rawFilters, 'saveEntries', false),
+      );
     }
 
-    const sorted = sortExtensions(filtered, sortBy);
+    const mode = await this.handleRepoAction(customRepoRaw, repoAction);
+
+    if (view === 'saved') {
+      const savedMap = getSavedEntries();
+      const savedRecords: RepoExtRecord[] = [];
+      for (const key of Object.keys(savedMap)) {
+        const entry = savedMap[key];
+        if (
+          entry &&
+          entry.ext &&
+          this.matchesFilters(entry.ext, langFilter, nsfwFilter)
+        ) {
+          savedRecords.push({
+            repo: entry.repo,
+            ext: entry.ext,
+            isCustom: entry.repo !== DEFAULT_REPO_URL,
+            isSaved: true,
+          });
+        }
+      }
+      const sorted = sortRecords(savedRecords, sortBy);
+      const start = (safePage - 1) * PAGE_SIZE;
+      return sorted.slice(start, start + PAGE_SIZE).map(toNovelItem);
+    }
+
+    const repos = getActiveRepos(mode);
+    if (repos.length === 0) {
+      throw new Error(
+        'No custom IReader repositories are saved yet. Paste a repo URL (e.g. https://raw.githubusercontent.com/IReaderorg/IReader-extensions/repov2/) into "Add / Custom Repo URL(s)" and tap Filter.',
+      );
+    }
+
+    const filtered: RepoExtRecord[] = [];
+    const seenKeys: Record<string, boolean> = {};
+    let loadedAny = false;
+    let lastError: Error | undefined;
+
+    for (const repo of repos) {
+      try {
+        const items = await getRepoExtensions(repo);
+        loadedAny = true;
+        const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
+        for (const ext of items) {
+          if (!this.matchesFilters(ext, langFilter, nsfwFilter)) {
+            continue;
+          }
+          const key = buildEntryKey(repo.baseUrl, (ext.pkg || '').trim());
+          if (!seenKeys[key]) {
+            seenKeys[key] = true;
+            filtered.push({ repo: repo.baseUrl, ext, isCustom });
+          }
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+
+    if (!loadedAny && lastError) {
+      throw lastError;
+    }
+
+    const sorted = sortRecords(filtered, sortBy);
     const start = (safePage - 1) * PAGE_SIZE;
-    return sorted
-      .slice(start, start + PAGE_SIZE)
-      .map(ext => toNovelItem(repoUrl, ext));
+    return sorted.slice(start, start + PAGE_SIZE).map(toNovelItem);
   }
 
   async searchNovels(
@@ -363,55 +752,98 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     const safePage = pageNo > 0 ? pageNo : 1;
     const query = (searchTerm || '').trim().toLowerCase();
     const terms = query ? query.split(/\s+/).filter(Boolean) : [];
-    const repoUrl = normalizeRepoUrl(DEFAULT_REPO_URL);
-    const items = await getRepoExtensions(repoUrl);
-    const matches: IReaderExtension[] = [];
+    const mode = safeStorageGet<string>(STORAGE_REPO_MODE) || 'use';
+    const repos = getActiveRepos(mode);
+    const activeRepos = repos.length > 0 ? repos : [getDefaultRepo()];
+    const matches: RepoExtRecord[] = [];
+    const seenKeys: Record<string, boolean> = {};
+    let loadedAny = false;
+    let lastError: Error | undefined;
 
-    for (const ext of items) {
-      if (!(ext.pkg || '').trim()) {
-        continue;
-      }
-      const lang = (ext.lang || '').toLowerCase();
-      const haystack = [
-        ext.name || '',
-        ext.pkg || '',
-        lang,
-        lang ? '[' + lang + ']' : '',
-        ext.nsfw ? 'nsfw [nsfw]' : 'sfw',
-        LANG_NAMES[lang] || '',
-        ext.description || '',
-        ext.sourceDir || '',
-        ext.apk || '',
-        ext.id !== undefined ? String(ext.id) : '',
-      ].join(' ');
-      if (terms.length === 0 || matchesSearch(haystack, terms)) {
-        matches.push(ext);
+    for (const repo of activeRepos) {
+      try {
+        const items = await getRepoExtensions(repo);
+        loadedAny = true;
+        const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
+        for (const ext of items) {
+          const pkg = (ext.pkg || '').trim();
+          if (!pkg) {
+            continue;
+          }
+          const lang = (ext.lang || '').toLowerCase();
+          const haystack = [
+            ext.name || '',
+            pkg,
+            lang,
+            lang ? '[' + lang + ']' : '',
+            ext.nsfw ? 'nsfw [nsfw]' : 'sfw',
+            LANG_NAMES[lang] || '',
+            ext.description || '',
+            ext.sourceDir || '',
+            ext.apk || '',
+            ext.id !== undefined ? String(ext.id) : '',
+            repo.baseUrl,
+            isCustom ? 'custom [custom]' : '',
+          ].join(' ');
+          if (terms.length === 0 || matchesSearch(haystack, terms)) {
+            const key = buildEntryKey(repo.baseUrl, pkg);
+            if (!seenKeys[key]) {
+              seenKeys[key] = true;
+              matches.push({ repo: repo.baseUrl, ext, isCustom });
+            }
+          }
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
       }
     }
 
-    const sorted = sortExtensions(matches, 'name');
+    if (!loadedAny && lastError) {
+      throw lastError;
+    }
+
+    const sorted = sortRecords(matches, 'name');
     const start = (safePage - 1) * PAGE_SIZE;
-    return sorted
-      .slice(start, start + PAGE_SIZE)
-      .map(ext => toNovelItem(repoUrl, ext));
+    return sorted.slice(start, start + PAGE_SIZE).map(toNovelItem);
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const decoded = decodeItemPath(novelPath);
-    const items = await getRepoExtensions(decoded.repo);
-    const ext = findByPkg(items, decoded.pkg);
+    const savedRepos = getSavedRepos();
+    const indexUrl = getRepoIndexUrl(decoded.repo, savedRepos);
+    const entryKey = buildEntryKey(decoded.repo, decoded.pkg);
+    let savedEntry = getSavedEntries()[entryKey];
+    let ext: IReaderExtension | undefined;
+
+    try {
+      const items = await getRepoExtensions({
+        baseUrl: decoded.repo,
+        indexUrl,
+      });
+      ext = findByPkg(items, decoded.pkg);
+    } catch (err) {
+      if (!savedEntry) {
+        throw err;
+      }
+      ext = savedEntry.ext;
+    }
+
+    if (!ext && savedEntry) {
+      ext = savedEntry.ext;
+    }
     if (!ext) {
       throw new Error(
         'IReader extension "' + decoded.pkg + '" was not found in index.json.',
       );
     }
 
-    const genres = ['IReader', formatLangLabel(ext.lang)];
-    if (ext.nsfw) {
-      genres.push('NSFW');
-    } else {
-      genres.push('SFW');
+    if (isSaveEnabled()) {
+      saveEntry(decoded.repo, ext);
+      savedEntry = getSavedEntries()[entryKey];
     }
+
+    const genres = ['IReader', formatLangLabel(ext.lang)];
+    genres.push(ext.nsfw ? 'NSFW' : 'SFW');
 
     const info: { label: string; value: string }[] = [
       { label: 'Package', value: ext.pkg || decoded.pkg },
@@ -426,6 +858,11 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
         value: ext.id !== undefined ? String(ext.id) : 'Unknown',
       },
       { label: 'NSFW', value: ext.nsfw ? 'Yes' : 'No' },
+      { label: 'Repository', value: decoded.repo },
+      {
+        label: 'Private Bookmark',
+        value: savedEntry ? 'Saved in LNReader (metadata only)' : 'Not saved',
+      },
     ];
     if (ext.sourceDir) {
       info.push({ label: 'Source Dir', value: ext.sourceDir });
@@ -440,7 +877,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       summaryParts.push(desc);
     }
     summaryParts.push(
-      'Read-only directory entry: Unlike Tsundoku (which installs Android APKs and loads compiled Kotlin/DEX bytecode via PathClassLoader), LNReader plugins run in a sandboxed JavaScript runtime and cannot install APKs or execute IReader extensions. Open the chapter below for metadata and direct download links.',
+      'Custom repositories and saved bookmarks stay strictly inside LNReader private plugin storage — no APKs are downloaded or installed on Android. Unlike Tsundoku (which installs APKs and loads compiled Kotlin/DEX bytecode via PathClassLoader), LNReader JS plugins cannot execute IReader APK extensions.',
     );
 
     return {
@@ -463,12 +900,37 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const decoded = decodeItemPath(chapterPath);
-    const items = await getRepoExtensions(decoded.repo);
-    const ext = findByPkg(items, decoded.pkg);
+    const savedRepos = getSavedRepos();
+    const indexUrl = getRepoIndexUrl(decoded.repo, savedRepos);
+    const entryKey = buildEntryKey(decoded.repo, decoded.pkg);
+    let savedEntry = getSavedEntries()[entryKey];
+    let ext: IReaderExtension | undefined;
+
+    try {
+      const items = await getRepoExtensions({
+        baseUrl: decoded.repo,
+        indexUrl,
+      });
+      ext = findByPkg(items, decoded.pkg);
+    } catch (err) {
+      if (!savedEntry) {
+        throw err;
+      }
+      ext = savedEntry.ext;
+    }
+
+    if (!ext && savedEntry) {
+      ext = savedEntry.ext;
+    }
     if (!ext) {
       throw new Error(
         'IReader extension "' + decoded.pkg + '" was not found in index.json.',
       );
+    }
+
+    if (isSaveEnabled()) {
+      saveEntry(decoded.repo, ext);
+      savedEntry = getSavedEntries()[entryKey];
     }
 
     const apkUrl = buildApkUrl(decoded.repo, ext.apk);
@@ -482,6 +944,13 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       ['Source ID', ext.id !== undefined ? String(ext.id) : 'Unknown'],
       ['NSFW', ext.nsfw ? 'Yes' : 'No'],
       ['Source Dir', ext.sourceDir || 'Unknown'],
+      ['Repository', decoded.repo],
+      [
+        'Private Storage',
+        savedEntry
+          ? 'Bookmarked privately inside LNReader (metadata only)'
+          : 'Not saved (enable "Save Viewed Entries Privately" filter)',
+      ],
     ];
     if (ext.assetsDir) {
       rows.push(['Assets Dir', ext.assetsDir]);
@@ -497,7 +966,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     if (iconUrl) {
       links.push(['Icon', iconUrl]);
     }
-    links.push(['Repository Index', decoded.repo + 'index.json']);
+    links.push(['Repository Index', indexUrl]);
     links.push(['IReader Extensions GitHub', GITHUB_REPO_URL]);
     links.push([
       'JS Bundle Index (IReader repov2)',
@@ -510,7 +979,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       parts.push('<p>' + escapeHtml((ext.description || '').trim()) + '</p>');
     }
     parts.push(
-      '<p><strong>Read-only directory entry:</strong> LNReader cannot install Android APKs or dynamically load Kotlin/DEX bytecode via <code>PathClassLoader</code>. Use the links below to inspect or download the extension outside LNReader.</p>',
+      "<p><strong>Private plugin storage only:</strong> Custom repositories and saved entries live inside LNReader's private <code>plugin_db</code> storage — nothing is installed on Android. LNReader cannot install APKs or execute compiled Kotlin/DEX bytecode via <code>PathClassLoader</code>.</p>",
     );
     parts.push('<h3>Metadata</h3><ul>');
     for (const row of rows) {

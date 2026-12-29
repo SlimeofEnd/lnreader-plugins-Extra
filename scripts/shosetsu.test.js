@@ -76,6 +76,23 @@ const MOCK_INDEX = {
   ],
 };
 
+const CUSTOM_REPO_BASE = 'https://custom.example.org/shosetsu/';
+const CUSTOM_INDEX = {
+  libraries: [],
+  scripts: [
+    {
+      id: 999,
+      name: 'CustomSource',
+      fileName: 'CustomSource',
+      imageURL: 'icons/CustomSource.png',
+      lang: 'en',
+      ver: '1.2.3',
+      libVer: '1.0.0',
+      type: 'LuaScript',
+    },
+  ],
+};
+
 const MOCK_LUA = `-- {"id":1,"ver":"3.0.1","libVer":"1.0.0","author":"Bigrand, TechnoJo4","dep":["novelvault>=1.0.0"]}
 return Require("novelvault")("https://novelfull.com", {
   name = "NovelFull",
@@ -83,13 +100,51 @@ return Require("novelvault")("https://novelfull.com", {
 })
 `;
 
-async function createPlugin(overrides = {}, targetPath = PLUGIN_PATH) {
+function createMemoryStorage() {
+  const db = {};
+  return {
+    get: key => db[key],
+    set: (key, val) => {
+      db[key] = val;
+    },
+    delete: key => {
+      delete db[key];
+    },
+    clearAll: () => {
+      for (const k of Object.keys(db)) {
+        delete db[k];
+      }
+    },
+    getAllKeys: () => Object.keys(db),
+  };
+}
+
+async function createPlugin(
+  overrides = {},
+  targetPath = PLUGIN_PATH,
+  storageImpl = createMemoryStorage(),
+) {
   return await loadPluginInstance(targetPath, {
     overrides: {
+      '@libs/storage': { storage: storageImpl },
       '@libs/fetch': {
         fetchApi: async url => {
           if (overrides[url]) {
-            return overrides[url];
+            return typeof overrides[url] === 'function'
+              ? overrides[url](url)
+              : overrides[url];
+          }
+          if (url === CUSTOM_REPO_BASE + 'index.json') {
+            return new Response(JSON.stringify(CUSTOM_INDEX), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (url === CUSTOM_REPO_BASE + 'src/en/CustomSource.lua') {
+            return new Response('-- {"id":999,"author":"Custom"}\nreturn {}', {
+              status: 200,
+              headers: { 'content-type': 'text/plain' },
+            });
           }
           if (url.endsWith('/index.json')) {
             return new Response(JSON.stringify(MOCK_INDEX), {
@@ -123,10 +178,12 @@ describe('Shosetsu Repo Directory plugin', () => {
     assert.equal(plugin.name, 'Shosetsu Repo Directory');
     assert.equal(plugin.icon, 'src/multi/shosetsu/icon.png');
     assert.equal(plugin.site, 'https://shosetsu.app/');
-    assert.equal(plugin.version, '1.0.0');
-    assert.ok(plugin.filters.repo);
+    assert.equal(plugin.version, '1.1.0');
+    assert.ok(plugin.filters.customRepo);
+    assert.ok(plugin.filters.repoAction);
     assert.ok(plugin.filters.entryType);
     assert.ok(plugin.filters.lang);
+    assert.ok(plugin.filters.cacheScripts);
   });
 
   it('lists scripts, rewrites 403 gitlab.io icons, and tolerates missing options', async () => {
@@ -154,6 +211,105 @@ describe('Shosetsu Repo Directory plugin', () => {
     assert.equal(jaOnly[0].name, 'Syosetsu [JA]');
   });
 
+  it('adds, persists, searches, removes, and clears custom repos in private storage', async () => {
+    const mem = createMemoryStorage();
+    const plugin = await createPlugin({}, PLUGIN_PATH, mem);
+
+    // Invalid URL rejected without saving
+    await assert.rejects(
+      () =>
+        plugin.popularNovels(1, {
+          filters: { customRepo: 'ftp://bad.example.com/repo' },
+        }),
+      /Invalid Shosetsu repository URL/,
+    );
+
+    // Add valid custom repo (with index.json suffix stripped cleanly)
+    const combined = await plugin.popularNovels(1, {
+      filters: { customRepo: CUSTOM_REPO_BASE + 'index.json' },
+    });
+    assert.ok(combined.some(x => x.name === 'CustomSource [EN] [CUSTOM]'));
+    assert.ok(combined.some(x => x.name === 'NovelFull [EN]'));
+
+    // Saved-only mode persists across empty customRepo
+    const savedOnly = await plugin.popularNovels(1, {
+      filters: { repoAction: 'saved' },
+    });
+    assert.equal(savedOnly.length, 1);
+    assert.equal(savedOnly[0].name, 'CustomSource [EN] [CUSTOM]');
+
+    // searchNovels searches saved repos
+    const searchHits = await plugin.searchNovels('CustomSource [EN]', 1);
+    assert.equal(searchHits.length, 1);
+
+    // Remove entered custom repo
+    const afterRemove = await plugin.popularNovels(1, {
+      filters: { customRepo: CUSTOM_REPO_BASE, repoAction: 'remove' },
+    });
+    assert.ok(!afterRemove.some(x => x.name.includes('[CUSTOM]')));
+
+    // Add back then clear all
+    await plugin.popularNovels(1, {
+      filters: { customRepo: CUSTOM_REPO_BASE },
+    });
+    const afterClear = await plugin.popularNovels(1, {
+      filters: { repoAction: 'clear' },
+    });
+    assert.ok(!afterClear.some(x => x.name.includes('[CUSTOM]')));
+  });
+
+  it('caches viewed .lua scripts privately in @libs/storage and reads them offline', async () => {
+    const mem = createMemoryStorage();
+    let offline = false;
+    const plugin = await createPlugin(
+      {
+        'https://gitlab.com/shosetsuorg/extensions/-/raw/dev/index.json': () =>
+          offline
+            ? new Response('Offline', { status: 503 })
+            : new Response(JSON.stringify(MOCK_INDEX), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+        'https://gitlab.com/shosetsuorg/extensions/-/raw/dev/src/en/NovelFull.lua':
+          () =>
+            offline
+              ? new Response('Offline', { status: 503 })
+              : new Response(MOCK_LUA, {
+                  status: 200,
+                  headers: { 'content-type': 'text/plain' },
+                }),
+      },
+      PLUGIN_PATH,
+      mem,
+    );
+
+    const list = await plugin.popularNovels(1, {
+      filters: { cacheScripts: true },
+    });
+    const nf = list.find(x => x.name === 'NovelFull [EN]');
+    const novel = await plugin.parseNovel(nf.path);
+    const srcHtml = await plugin.parseChapter(novel.chapters[1].path);
+    assert.match(srcHtml, /Saved privately inside LNReader plugin storage/);
+
+    // Verify private cache listing
+    const cachedList = await plugin.popularNovels(1, {
+      filters: { entryType: 'cached' },
+    });
+    assert.equal(cachedList.length, 1);
+    assert.equal(cachedList[0].name, 'NovelFull [EN] [SAVED]');
+
+    // Go offline and verify cached script still loads
+    offline = true;
+    const offlineSrc = await plugin.parseChapter(novel.chapters[1].path);
+    assert.match(offlineSrc, /Loaded from LNReader private plugin cache/);
+
+    // Clear private script cache
+    const afterClear = await plugin.popularNovels(1, {
+      filters: { repoAction: 'clearCache', entryType: 'cached' },
+    });
+    assert.equal(afterClear.length, 0);
+  });
+
   it('supports multi-term search across scripts and libraries', async () => {
     const plugin = await createPlugin();
     const byLang = await plugin.searchNovels('japanese syo', 1);
@@ -172,7 +328,7 @@ describe('Shosetsu Repo Directory plugin', () => {
     const novel = await plugin.parseNovel(nf.path);
     assert.equal(novel.name, 'NovelFull');
     assert.equal(novel.chapters.length, 2);
-    assert.match(novel.summary, /Read-only directory entry/i);
+    assert.match(novel.summary, /privately inside LNReader/i);
 
     const overview = await plugin.parseChapter(novel.chapters[0].path);
     assert.match(overview, /NovelFull\.lua/);
@@ -203,7 +359,7 @@ describe('Shosetsu Repo Directory plugin', () => {
     await assert.rejects(() => plugin.parseNovel(badPath), /Invalid Shosetsu/);
   });
 
-  it('surfaces Cloudflare challenge and invalid JSON errors', async () => {
+  it('surfaces Cloudflare challenge errors', async () => {
     const plugin = await createPlugin({
       'https://gitlab.com/shosetsuorg/extensions/-/raw/dev/index.json':
         new Response('<title>Just a moment...</title>__cf_chl', {
@@ -224,6 +380,7 @@ describe('Shosetsu Repo Directory plugin', () => {
     if (fs.existsSync(COMPILED_PLUGIN_PATH)) {
       const compiled = await createPlugin({}, COMPILED_PLUGIN_PATH);
       assert.equal(compiled.id, 'shosetsu');
+      assert.equal(compiled.version, '1.1.0');
     }
   });
 });

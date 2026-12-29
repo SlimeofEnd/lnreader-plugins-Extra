@@ -15,6 +15,7 @@ const COMPILED_PLUGIN_PATH = path.join(
 
 const INDEX_URL =
   'https://raw.githubusercontent.com/IReaderorg/IReader-extensions/repov2/index.json';
+const CUSTOM_REPO_BASE = 'https://custom.example.org/ireader/repov2/';
 
 const MOCK_EXTENSIONS = [
   {
@@ -56,12 +57,54 @@ const MOCK_EXTENSIONS = [
   },
 ];
 
-async function createPlugin(indexResponse, targetPath = PLUGIN_PATH) {
+const CUSTOM_EXTENSIONS = [
+  {
+    pkg: 'ireader.customsite.en',
+    apk: 'ireader-en-customsite-v2.0.apk',
+    name: 'CustomSite',
+    id: '987654321',
+    lang: 'en',
+    code: 12,
+    version: '2.0',
+    description: 'Custom repo source',
+    nsfw: false,
+    sourceDir: 'customsite',
+  },
+];
+
+function createMemoryStorage() {
+  const db = {};
+  return {
+    get: key => db[key],
+    set: (key, val) => {
+      db[key] = val;
+    },
+    delete: key => {
+      delete db[key];
+    },
+    clearAll: () => {
+      for (const k of Object.keys(db)) {
+        delete db[k];
+      }
+    },
+    getAllKeys: () => Object.keys(db),
+  };
+}
+
+async function createPlugin(
+  indexResponse,
+  targetPath = PLUGIN_PATH,
+  storageImpl = createMemoryStorage(),
+) {
   return await loadPluginInstance(targetPath, {
     overrides: {
+      '@libs/storage': { storage: storageImpl },
       '@libs/fetch': {
         fetchApi: async url => {
           if (url === INDEX_URL) {
+            if (typeof indexResponse === 'function') {
+              return indexResponse(url);
+            }
             return (
               indexResponse ||
               new Response(JSON.stringify(MOCK_EXTENSIONS), {
@@ -69,6 +112,15 @@ async function createPlugin(indexResponse, targetPath = PLUGIN_PATH) {
                 headers: { 'content-type': 'application/json' },
               })
             );
+          }
+          if (
+            url === CUSTOM_REPO_BASE + 'index.min.json' ||
+            url === CUSTOM_REPO_BASE + 'index.json'
+          ) {
+            return new Response(JSON.stringify(CUSTOM_EXTENSIONS), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
           }
           return new Response('Not Found', { status: 404 });
         },
@@ -87,10 +139,14 @@ describe('IReader Repo Directory plugin', () => {
       plugin.site,
       'https://github.com/IReaderorg/IReader-extensions',
     );
-    assert.equal(plugin.version, '1.0.0');
+    assert.equal(plugin.version, '1.1.0');
+    assert.ok(plugin.filters.customRepo);
+    assert.ok(plugin.filters.repoAction);
+    assert.ok(plugin.filters.view);
     assert.ok(plugin.filters.lang);
     assert.ok(plugin.filters.nsfw);
     assert.ok(plugin.filters.sort);
+    assert.ok(plugin.filters.saveEntries);
   });
 
   it('lists, filters by lang/nsfw, sorts by code, and handles missing options', async () => {
@@ -121,6 +177,87 @@ describe('IReader Repo Directory plugin', () => {
     assert.equal(byCode[0].name, 'ArchiveOfOurOwn [EN] [NSFW]');
   });
 
+  it('adds, persists, searches, removes, and clears custom repos in private storage', async () => {
+    const mem = createMemoryStorage();
+    const plugin = await createPlugin(undefined, PLUGIN_PATH, mem);
+
+    await assert.rejects(
+      () =>
+        plugin.popularNovels(1, {
+          filters: { customRepo: 'not-a-url' },
+        }),
+      /Invalid IReader repository URL/,
+    );
+
+    const combined = await plugin.popularNovels(1, {
+      filters: { customRepo: CUSTOM_REPO_BASE + 'index.min.json' },
+    });
+    assert.ok(combined.some(x => x.name === 'CustomSite [EN] [CUSTOM]'));
+    assert.ok(combined.some(x => x.name === 'AllNovel [EN]'));
+
+    const savedOnly = await plugin.popularNovels(1, {
+      filters: { repoAction: 'saved' },
+    });
+    assert.equal(savedOnly.length, 1);
+    assert.equal(savedOnly[0].name, 'CustomSite [EN] [CUSTOM]');
+
+    const searchHits = await plugin.searchNovels('customsite [en]', 1);
+    assert.equal(searchHits.length, 1);
+
+    const customNovel = await plugin.parseNovel(savedOnly[0].path);
+    assert.equal(customNovel.name, 'CustomSite');
+
+    const afterRemove = await plugin.popularNovels(1, {
+      filters: { customRepo: CUSTOM_REPO_BASE, repoAction: 'remove' },
+    });
+    assert.ok(!afterRemove.some(x => x.name.includes('[CUSTOM]')));
+
+    await plugin.popularNovels(1, {
+      filters: { customRepo: CUSTOM_REPO_BASE },
+    });
+    const afterClear = await plugin.popularNovels(1, {
+      filters: { repoAction: 'clear' },
+    });
+    assert.ok(!afterClear.some(x => x.name.includes('[CUSTOM]')));
+  });
+
+  it('bookmarks metadata privately in @libs/storage and reads it offline', async () => {
+    const mem = createMemoryStorage();
+    let offline = false;
+    const plugin = await createPlugin(
+      () =>
+        offline
+          ? new Response('Offline', { status: 503 })
+          : new Response(JSON.stringify(MOCK_EXTENSIONS), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+      PLUGIN_PATH,
+      mem,
+    );
+
+    const list = await plugin.popularNovels(1, {
+      filters: { saveEntries: true },
+    });
+    const allNovel = list.find(x => x.name === 'AllNovel [EN]');
+    await plugin.parseNovel(allNovel.path);
+
+    const savedList = await plugin.popularNovels(1, {
+      filters: { view: 'saved' },
+    });
+    assert.equal(savedList.length, 1);
+    assert.equal(savedList[0].name, 'AllNovel [EN] [SAVED]');
+
+    offline = true;
+    const offlineHtml = await plugin.parseChapter(savedList[0].path);
+    assert.match(offlineHtml, /Bookmarked privately inside LNReader/);
+
+    const afterClear = await plugin.popularNovels(1, {
+      filters: { repoAction: 'clearSaved', view: 'saved' },
+    });
+    assert.equal(afterClear.length, 0);
+  });
+
   it('supports multi-term search across package, lang, and description', async () => {
     const plugin = await createPlugin();
     const matches = await plugin.searchNovels('arabic mtl', 1);
@@ -138,7 +275,7 @@ describe('IReader Repo Directory plugin', () => {
     const allNovel = all.find(x => x.name === 'AllNovel [EN]');
     const novel = await plugin.parseNovel(allNovel.path);
     assert.equal(novel.name, 'AllNovel');
-    assert.match(novel.summary, /Read-only directory entry/i);
+    assert.match(novel.summary, /private plugin storage/i);
     assert.match(novel.summary, /PathClassLoader/i);
     assert.equal(novel.chapters.length, 1);
 
@@ -172,6 +309,7 @@ describe('IReader Repo Directory plugin', () => {
     if (fs.existsSync(COMPILED_PLUGIN_PATH)) {
       const compiled = await createPlugin(undefined, COMPILED_PLUGIN_PATH);
       assert.equal(compiled.id, 'ireader');
+      assert.equal(compiled.version, '1.1.0');
     }
   });
 });
