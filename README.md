@@ -20,10 +20,7 @@ Pushes to `main` automatically compile, minify, generate the manifest, and publi
 
 | Plugin | Language | Site | Version | Filters | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **Cyrisia** (`cyrisia`) | English | https://cyrisia.com/ | `1.2.0` | Type (3), Sort by (7) | Supports web novels (`.txt`, ~59.5k), light novels (`.epub`, ~1.1k), and mixed `.epub`/`.txt` series (~60.6k total). Includes `All Novels` / `Web Novels` / `Light Novels` filter, latest updates, compact `/api/titles` search (folded + multi-word + CJK), full metadata, ratings, `#ch-data` & `.vol-list` chapter lists, pure-JS Hermes-safe EPUB reader using HTTP `Range` requests (skips multi-MB images), `blob()`/`FileReader` fallback for older LNReader builds, truncation checks, and Kobo HTML cleanup. Comics (`.cbz`) are excluded (image archives); Cyrisia hosts no PDFs. |
-| **Elscione** (`elscione`) | Multi | https://server.elsci.one/ | `1.2.0` | Collection (5), Server (2) | Multi-language h5ai server (EN/JP/Multi collections, automatic fallback between `server.elsci.one` and `server.elscione.com`). Uses GET HTML-first on mirror, removes forbidden `Origin` header, tolerates missing/string filter options for third-party LNReader-compatible apps, extracts EPUBs via HTTP `Range` requests with `blob()`/`FileReader` fallback, handles Kobo `<script .../>` XHTML and HTML cleanup, and detects Cloudflare challenges. PDF/CBZ/CBR files are skipped. |
 | **NovelUp+** (`novelup`) | 日本語 (Japanese) | https://novelup.plus/ | `1.0.0` | Genre / Category (20), Period (5) | Supports rankings, latest novels, search, paginated TOC (100 eps/page), furigana (`<ruby>`), illustrations, foreword/afterword. Detects AWS WAF challenges and prompts to open in WebView. |
-| **Tsundoku Docs** (`tsundoku`) | English | https://tsundoku-otaku.github.io/ | `1.0.0` | — | Direct port of `TsundokuDocs.kt` from `wasu-code/novel-compat-shosetsu` (`src/en/tsundoku`). Lists and searches sidebar documentation pages, reads `og:*` metadata and last-updated timestamps, and extracts cleaned `.main` HTML with absolute links/images. |
 
 ## Repository Structure
 
