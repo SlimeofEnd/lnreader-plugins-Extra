@@ -197,9 +197,14 @@ describe('NovelUp+ plugin', () => {
     assert.equal(plugin.name, 'NovelUp+');
     assert.equal(plugin.site, 'https://novelup.plus/');
     assert.equal(plugin.icon, 'src/jp/novelup/icon.png');
-    assert.equal(plugin.version, '1.0.3');
+    assert.equal(plugin.version, '1.1.0');
     assert.ok(plugin.filters.genre.options.length >= 15);
     assert.equal(plugin.filters.period.options.length, 5);
+    assert.equal(plugin.filters.tag.type, 'Text');
+    assert.equal(plugin.filters.tag.value, '');
+    assert.equal(plugin.filters.popularTag.type, 'Picker');
+    assert.equal(plugin.filters.popularTag.value, 'none');
+    assert.ok(plugin.filters.popularTag.options.length >= 10);
   });
 
   it('parses ranking pages, deduplicates, ignores stamps, and supports latest novels', async () => {
@@ -273,6 +278,75 @@ describe('NovelUp+ plugin', () => {
         path: 'story/439593115',
       },
     ]);
+  });
+
+  it('supports tag search via filters (text input & popular tag picker) and # / tag: prefixes', async () => {
+    const tagMedicalUrl = `https://novelup.plus/search?q=${encodeURIComponent('医療')}&search[tag]=1&p=1`;
+    const tagMedicalPage2Url = `https://novelup.plus/search?q=${encodeURIComponent('医療')}&search[tag]=1&p=2`;
+    const tagMultiUrl = `https://novelup.plus/search?q=${encodeURIComponent('医療 ホラー')}&search[tag]=1&p=1`;
+    const tagZamaaUrl = `https://novelup.plus/search?q=${encodeURIComponent('ざまぁ')}&search[tag]=1&p=1`;
+    const rankingUrl = 'https://novelup.plus/ranking/all/day';
+
+    const { plugin, requestedUrls } = await createPluginWithRoutes({
+      [tagMedicalUrl]: makeResponse(SEARCH_SUMALLY_HTML),
+      [tagMedicalPage2Url]: makeResponse('Not Found', 404),
+      [tagMultiUrl]: makeResponse(SEARCH_SUMALLY_HTML),
+      [tagZamaaUrl]: makeResponse(SEARCH_SUMALLY_HTML),
+      [rankingUrl]: makeResponse(RANKING_PAGE_HTML),
+    });
+
+    // Empty prefix searches return [] without hitting the network
+    assert.deepEqual(await plugin.searchNovels('#', 1), []);
+    assert.deepEqual(await plugin.searchNovels('tag:   ', 1), []);
+    assert.equal(requestedUrls.length, 0);
+
+    // # prefix and tag: prefix route to search[tag]=1
+    const hashResults = await plugin.searchNovels('#医療', 1);
+    assert.equal(hashResults.length, 1);
+    assert.ok(requestedUrls.includes(tagMedicalUrl));
+
+    const prefixResults = await plugin.searchNovels('tag:医療', 1);
+    assert.equal(prefixResults.length, 1);
+    assert.deepEqual(await plugin.searchNovels('#医療', 2), []);
+
+    // Custom tag filter normalizes # prefix and full-width spaces and overrides popularTag & showLatestNovels
+    const customResults = await plugin.popularNovels(1, {
+      showLatestNovels: true,
+      filters: {
+        genre: { value: 'all' },
+        period: { value: 'day' },
+        tag: { value: '#医療\u3000ホラー' },
+        popularTag: { value: 'ざまぁ' },
+      },
+    });
+    assert.equal(customResults.length, 1);
+    assert.ok(requestedUrls.includes(tagMultiUrl));
+
+    // Popular tag picker runs when custom tag is blank
+    const popularResults = await plugin.popularNovels(1, {
+      showLatestNovels: false,
+      filters: {
+        genre: { value: 'all' },
+        period: { value: 'day' },
+        tag: { value: '' },
+        popularTag: { value: 'ざまぁ' },
+      },
+    });
+    assert.equal(popularResults.length, 1);
+    assert.ok(requestedUrls.includes(tagZamaaUrl));
+
+    // popularTag 'none' with empty tag falls back to ranking
+    const fallbackResults = await plugin.popularNovels(1, {
+      showLatestNovels: false,
+      filters: {
+        genre: { value: 'all' },
+        period: { value: 'day' },
+        tag: { value: '  ' },
+        popularTag: { value: 'none' },
+      },
+    });
+    assert.equal(fallbackResults.length, 2);
+    assert.ok(requestedUrls.includes(rankingUrl));
   });
 
   it('parses novel metadata and paginated TOC across multiple pages', async () => {

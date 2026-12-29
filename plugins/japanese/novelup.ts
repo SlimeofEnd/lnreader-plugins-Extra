@@ -61,7 +61,7 @@ class NovelUp implements Plugin.PluginBase {
   name = 'NovelUp+';
   icon = 'src/jp/novelup/icon.png';
   site = 'https://novelup.plus/';
-  version = '1.0.3';
+  version = '1.1.0';
 
   filters = {
     genre: {
@@ -104,6 +104,47 @@ class NovelUp implements Plugin.PluginBase {
         { label: '月間 (Monthly)', value: 'month' },
         { label: '年間 (Yearly)', value: 'year' },
         { label: '累計 (All-time)', value: 'millennium' },
+      ],
+    },
+    tag: {
+      type: FilterTypes.TextInput,
+      label: 'Search by Tag (タグ検索)',
+      value: '',
+    },
+    popularTag: {
+      type: FilterTypes.Picker,
+      label: 'Popular Tag (人気タグ)',
+      value: 'none',
+      options: [
+        { label: 'None (使用しない)', value: 'none' },
+        {
+          label: 'ノベプラオンリー (NovelUp+ Only)',
+          value: 'ノベプラオンリー',
+        },
+        { label: 'オリジナル小説 (Original)', value: 'オリジナル小説' },
+        { label: '男主人公 (Male Protagonist)', value: '男主人公' },
+        { label: '女主人公 (Female Protagonist)', value: '女主人公' },
+        { label: '転生／転移 (Reincarnation/Isekai)', value: '転生／転移' },
+        {
+          label: '異世界ファンタジー (Isekai Fantasy)',
+          value: '異世界ファンタジー',
+        },
+        {
+          label: '現代ファンタジー (Modern Fantasy)',
+          value: '現代ファンタジー',
+        },
+        {
+          label: 'アクション／バトル (Action/Battle)',
+          value: 'アクション／バトル',
+        },
+        { label: '日常 (Slice of Life)', value: '日常' },
+        { label: '戦記 (Military/War)', value: '戦記' },
+        { label: 'ざまぁ (Zamaa/Revenge)', value: 'ざまぁ' },
+        { label: '一話完結 (One-shot)', value: '一話完結' },
+        { label: 'R15', value: 'R15' },
+        { label: '残酷描写あり (Cruel Depictions)', value: '残酷描写あり' },
+        { label: '暴力描写あり (Violence)', value: '暴力描写あり' },
+        { label: '性的表現あり (Sexual Content)', value: '性的表現あり' },
       ],
     },
   } satisfies Filters;
@@ -695,6 +736,19 @@ class NovelUp implements Plugin.PluginBase {
     return paragraphs.join('\n');
   }
 
+  private normalizeTagQuery(raw: string): string {
+    return raw
+      .replace(/\u3000/g, ' ')
+      .trim()
+      .replace(/^(?:#+|tag:\s*)/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  private buildTagSearchUrl(tag: string, page: number): string {
+    return `${this.site}search?q=${encodeURIComponent(tag)}&search[tag]=1&p=${page}`;
+  }
+
   async popularNovels(
     pageNo: number,
     {
@@ -703,9 +757,19 @@ class NovelUp implements Plugin.PluginBase {
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
     const page = pageNo > 0 ? pageNo : 1;
-    let url: string;
+    const rawCustomTag = filters?.tag?.value || '';
+    const customTag = this.normalizeTagQuery(rawCustomTag);
+    const rawPopularTag = filters?.popularTag?.value || '';
+    const popularTag =
+      rawPopularTag && rawPopularTag !== 'none'
+        ? this.normalizeTagQuery(rawPopularTag)
+        : '';
+    const selectedTag = customTag || popularTag;
 
-    if (showLatestNovels) {
+    let url: string;
+    if (selectedTag) {
+      url = this.buildTagSearchUrl(selectedTag, page);
+    } else if (showLatestNovels) {
       url = `${this.site}search?p=${page}`;
     } else {
       const genre = filters?.genre?.value || 'all';
@@ -725,10 +789,18 @@ class NovelUp implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    const term = searchTerm.trim();
-    if (!term) return [];
+    const raw = searchTerm.replace(/\u3000/g, ' ').trim();
+    if (!raw) return [];
     const page = pageNo > 0 ? pageNo : 1;
-    const url = `${this.site}search?q=${encodeURIComponent(term)}&search[story]=1&p=${page}`;
+
+    let url: string;
+    if (/^(?:#|tag:)/i.test(raw)) {
+      const tag = this.normalizeTagQuery(raw);
+      if (!tag) return [];
+      url = this.buildTagSearchUrl(tag, page);
+    } else {
+      url = `${this.site}search?q=${encodeURIComponent(raw)}&search[story]=1&p=${page}`;
+    }
 
     const html = await this.fetchHtml(url, page > 1);
     if (!html) return [];

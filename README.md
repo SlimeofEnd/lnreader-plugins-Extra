@@ -20,7 +20,7 @@ Pushes to `main` automatically compile, minify, generate the manifest, and publi
 
 | Plugin | Language | Site | Version | Filters | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **NovelUp+** (`novelup`) | 日本語 (Japanese) | https://novelup.plus/ | `1.0.3` | Genre / Category (20), Period (5) | Supports rankings, latest novels, search, paginated TOC (100 eps/page), flat top-level `<p>` paragraphs (handles raw newlines via direct DOM text-node walking for LNReader & Tadami/Jsoup compatibility, `<br>`, CRLF, entity/Unicode breaks, multiline `<span>`, Japanese indent), furigana (`<ruby>`), illustrations, foreword/afterword. Detects AWS WAF challenges and prompts to open in WebView. |
+| **NovelUp+** (`novelup`) | 日本語 (Japanese) | https://novelup.plus/ | `1.1.0` | Genre / Category (20), Period (5), Tag Search (text), Popular Tag (17) | Supports rankings, latest novels, story search, tag search (via **Search by Tag** / **Popular Tag** filters or `#tag` / `tag:tag` in the search bar), paginated TOC (100 eps/page), flat top-level `<p>` paragraphs (handles raw newlines via direct DOM text-node walking for LNReader & Tadami/Jsoup compatibility, `<br>`, CRLF, entity/Unicode breaks, multiline `<span>`, Japanese indent), furigana (`<ruby>`), illustrations, foreword/afterword. Detects AWS WAF challenges and prompts to open in WebView. |
 
 ## Repository Structure
 
