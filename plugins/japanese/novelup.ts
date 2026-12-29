@@ -61,7 +61,7 @@ class NovelUp implements Plugin.PluginBase {
   name = 'NovelUp+';
   icon = 'src/jp/novelup/icon.png';
   site = 'https://novelup.plus/';
-  version = '1.0.1';
+  version = '1.0.2';
 
   filters = {
     genre: {
@@ -237,9 +237,10 @@ class NovelUp implements Plugin.PluginBase {
   private splitInlineHtmlIntoParagraphs(html: string): string[] {
     if (!html) return [];
 
-    // Collapse `<br>` followed by an optional single newline so `<br>\n` is not doubled.
+    // Normalize all newline encodings (entities, CRLF, Unicode LS/PS/NEL) and `<br>` tags.
     const normalized = html
-      .replace(/\r\n?/g, '\n')
+      .replace(/&#(?:10|x0*a);|&#(?:13|x0*d);/gi, '\n')
+      .replace(/\r\n?|\u2028|\u2029|\u0085/g, '\n')
       .replace(/<br\s*\/?>[ \t]*\n?/gi, '\n');
 
     const lines: string[] = [];
@@ -269,7 +270,11 @@ class NovelUp implements Plugin.PluginBase {
       if (ch === '<') {
         const rest = normalized.slice(i);
         if (/^<ruby\b/i.test(rest)) {
-          rubyDepth += 1;
+          // Only suppress splitting inside `<ruby>` when a closing tag appears nearby.
+          const closeIdx = rest.search(/<\/ruby\s*>/i);
+          if (closeIdx !== -1 && closeIdx < 200) {
+            rubyDepth += 1;
+          }
         } else if (/^<\/ruby\s*>/i.test(rest) && rubyDepth > 0) {
           rubyDepth -= 1;
         }
@@ -375,6 +380,23 @@ class NovelUp implements Plugin.PluginBase {
             if (outer) output.push(outer);
           }
           continue;
+        }
+        // Unwrap <span> wrappers that span multiple lines or contain <br>/block tags
+        // so emitted <p> tags stay balanced and never collapse into one wrapper.
+        if (tagName === 'span') {
+          const inner = nodeEl.html() || '';
+          const hasLineBreaks =
+            /<br\b|<p\b|<div\b|&#(?:10|13|x0*[ad]);|[\r\n\u2028\u2029\u0085]/i.test(
+              inner,
+            );
+          if (hasLineBreaks && !/<ruby\b/i.test(inner.slice(0, 10))) {
+            flushInline();
+            const nested = this.collectBlockParagraphs($, inner);
+            for (const p of nested) {
+              output.push(p);
+            }
+            continue;
+          }
         }
       }
       const serialized = $.html(nodeEl);
@@ -652,7 +674,8 @@ class NovelUp implements Plugin.PluginBase {
 
     const foreword = this.formatRichSection($, 'div.novel_foreword');
     if (foreword) {
-      parts.push(`<div class="novel_foreword">${foreword}</div><hr />`);
+      parts.push(foreword);
+      parts.push('<hr />');
     }
 
     const body =
@@ -663,11 +686,12 @@ class NovelUp implements Plugin.PluginBase {
     if (!body) {
       throw new Error('No readable chapter content found on NovelUp+.');
     }
-    parts.push(`<div class="episode_content">${body}</div>`);
+    parts.push(body);
 
     const afterword = this.formatRichSection($, 'div.novel_afterword');
     if (afterword) {
-      parts.push(`<hr /><div class="novel_afterword">${afterword}</div>`);
+      parts.push('<hr />');
+      parts.push(afterword);
     }
 
     return parts.join('\n');

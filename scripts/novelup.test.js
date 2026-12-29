@@ -197,7 +197,7 @@ describe('NovelUp+ plugin', () => {
     assert.equal(plugin.name, 'NovelUp+');
     assert.equal(plugin.site, 'https://novelup.plus/');
     assert.equal(plugin.icon, 'src/jp/novelup/icon.png');
-    assert.equal(plugin.version, '1.0.1');
+    assert.equal(plugin.version, '1.0.2');
     assert.ok(plugin.filters.genre.options.length >= 15);
     assert.equal(plugin.filters.period.options.length, 5);
   });
@@ -411,11 +411,41 @@ describe('NovelUp+ plugin', () => {
         '<p><img src="https://novelup.plus/uploads/9/9.png" alt="絵"></p>',
       ),
     );
-    // No leading or trailing blank spacer paragraph inside episode_content
-    assert.ok(!html.includes('<div class="episode_content"><p><br /></p>'));
+    // Flat top-level <p> tags (no outer episode_content div wrapper)
+    assert.ok(!html.includes('<div class="episode_content">'));
     assert.ok(!html.includes('<p><br /></p></div>'));
     // No nested <p><p>
     assert.ok(!html.includes('<p><p>'));
+  });
+
+  it('unwraps multiline spans, handles entity/Unicode line breaks, and ignores unclosed <ruby>', async () => {
+    const edgeHtml = `
+<html>
+<body>
+  <div class="episode_title"><h1>●016 フレームギア演習・実技</h1></div>
+  <div class="content">
+    <p id="episode_content"><span>「油断していると怪我をしますよ」&#10;&#10;\u3000丸い卵が横倒しに並んだようなフレームユニットの前で。\u2028\u3000フレームギアを操縦できる。</span></p>
+  </div>
+</body>
+</html>
+`;
+    const { plugin } = await createPluginWithRoutes({
+      'https://novelup.plus/story/702598705/121320991': makeResponse(edgeHtml),
+    });
+
+    const html = await plugin.parseChapter('story/702598705/121320991');
+    assert.equal(
+      html,
+      [
+        '<h2>●016 フレームギア演習・実技</h2>',
+        '<p>「油断していると怪我をしますよ」</p>',
+        '<p><br /></p>',
+        '<p>\u3000丸い卵が横倒しに並んだようなフレームユニットの前で。</p>',
+        '<p>\u3000フレームギアを操縦できる。</p>',
+      ].join('\n'),
+    );
+    assert.ok(!html.includes('<span>'));
+    assert.ok(!html.includes('<div'));
   });
 
   it('detects AWS WAF challenges and directs user to WebView', async () => {
