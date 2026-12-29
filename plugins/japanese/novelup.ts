@@ -61,7 +61,7 @@ class NovelUp implements Plugin.PluginBase {
   name = 'NovelUp+';
   icon = 'src/jp/novelup/icon.png';
   site = 'https://novelup.plus/';
-  version = '1.0.0';
+  version = '1.0.1';
 
   filters = {
     genre: {
@@ -223,6 +223,168 @@ class NovelUp implements Plugin.PluginBase {
       .trim();
   }
 
+  private isEmptyParagraphHtml(fragment: string): boolean {
+    if (/<(?:img|hr|svg|audio|video|iframe)\b/i.test(fragment)) {
+      return false;
+    }
+    const stripped = fragment
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+      .trim();
+    return stripped.length === 0;
+  }
+
+  private splitInlineHtmlIntoParagraphs(html: string): string[] {
+    if (!html) return [];
+
+    // Collapse `<br>` followed by an optional single newline so `<br>\n` is not doubled.
+    const normalized = html
+      .replace(/\r\n?/g, '\n')
+      .replace(/<br\s*\/?>[ \t]*\n?/gi, '\n');
+
+    const lines: string[] = [];
+    let current = '';
+    let inTag = false;
+    let quoteChar = '';
+    let rubyDepth = 0;
+
+    for (let i = 0; i < normalized.length; i += 1) {
+      const ch = normalized.charAt(i);
+      if (inTag) {
+        if (quoteChar) {
+          if (ch === quoteChar) quoteChar = '';
+          current += ch;
+        } else if (ch === '"' || ch === "'") {
+          quoteChar = ch;
+          current += ch;
+        } else if (ch === '\n') {
+          current += ' ';
+        } else {
+          if (ch === '>') inTag = false;
+          current += ch;
+        }
+        continue;
+      }
+
+      if (ch === '<') {
+        const rest = normalized.slice(i);
+        if (/^<ruby\b/i.test(rest)) {
+          rubyDepth += 1;
+        } else if (/^<\/ruby\s*>/i.test(rest) && rubyDepth > 0) {
+          rubyDepth -= 1;
+        }
+        inTag = true;
+        current += ch;
+        continue;
+      }
+
+      if (ch === '\n' && rubyDepth === 0) {
+        lines.push(current);
+        current = '';
+        continue;
+      }
+
+      current += ch;
+    }
+    lines.push(current);
+
+    const paragraphs: string[] = [];
+    let consecutiveBlank = 0;
+    let hasContent = false;
+
+    for (const rawLine of lines) {
+      // Preserve Japanese full-width space (\u3000) indentation on content lines.
+      const trimmedLine = rawLine.replace(/^[ \t]+|[ \t]+$/g, '');
+      if (this.isEmptyParagraphHtml(trimmedLine)) {
+        if (hasContent && consecutiveBlank < 2) {
+          paragraphs.push('<p><br /></p>');
+          consecutiveBlank += 1;
+        }
+      } else {
+        paragraphs.push(`<p>${trimmedLine}</p>`);
+        consecutiveBlank = 0;
+        hasContent = true;
+      }
+    }
+
+    // Trim trailing blank spacer paragraphs.
+    while (
+      paragraphs.length > 0 &&
+      paragraphs[paragraphs.length - 1] === '<p><br /></p>'
+    ) {
+      paragraphs.pop();
+    }
+
+    return paragraphs;
+  }
+
+  private collectBlockParagraphs(
+    $: CheerioAPI,
+    containerHtml: string,
+  ): string[] {
+    const wrapper = loadCheerio(`<div>${containerHtml}</div>`)('div').first();
+    const blockTags: Record<string, boolean> = {
+      p: true,
+      div: true,
+      blockquote: true,
+      h1: true,
+      h2: true,
+      h3: true,
+      h4: true,
+      h5: true,
+      h6: true,
+      ul: true,
+      ol: true,
+      table: true,
+      figure: true,
+      hr: true,
+      pre: true,
+    };
+    const unwrapTags: Record<string, boolean> = {
+      p: true,
+      div: true,
+    };
+
+    const output: string[] = [];
+    let inlineBuffer = '';
+
+    const flushInline = () => {
+      if (!inlineBuffer) return;
+      const paras = this.splitInlineHtmlIntoParagraphs(inlineBuffer);
+      for (const p of paras) {
+        output.push(p);
+      }
+      inlineBuffer = '';
+    };
+
+    const nodes = wrapper.contents().toArray();
+    for (const node of nodes) {
+      const nodeEl = $(node);
+      if (node.type === 'tag' && node.name) {
+        const tagName = node.name.toLowerCase();
+        if (blockTags[tagName]) {
+          flushInline();
+          if (unwrapTags[tagName]) {
+            const inner = nodeEl.html() || '';
+            const nested = this.collectBlockParagraphs($, inner);
+            for (const p of nested) {
+              output.push(p);
+            }
+          } else {
+            const outer = $.html(nodeEl);
+            if (outer) output.push(outer);
+          }
+          continue;
+        }
+      }
+      const serialized = $.html(nodeEl);
+      if (serialized) inlineBuffer += serialized;
+    }
+    flushInline();
+
+    return output;
+  }
+
   private formatRichSection($: CheerioAPI, selector: string): string {
     const section = $(selector).first();
     if (!section.length) return '';
@@ -244,7 +406,8 @@ class NovelUp implements Plugin.PluginBase {
     if (!plainText && !hasImages) return '';
 
     const rawHtml = clone.html() || '';
-    return rawHtml.replace(/\r\n/g, '\n').replace(/\n/g, '<br />');
+    const paragraphs = this.collectBlockParagraphs($, rawHtml);
+    return paragraphs.join('\n');
   }
 
   async popularNovels(

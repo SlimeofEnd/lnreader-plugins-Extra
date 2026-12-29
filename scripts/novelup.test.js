@@ -197,7 +197,7 @@ describe('NovelUp+ plugin', () => {
     assert.equal(plugin.name, 'NovelUp+');
     assert.equal(plugin.site, 'https://novelup.plus/');
     assert.equal(plugin.icon, 'src/jp/novelup/icon.png');
-    assert.equal(plugin.version, '1.0.0');
+    assert.equal(plugin.version, '1.0.1');
     assert.ok(plugin.filters.genre.options.length >= 15);
     assert.equal(plugin.filters.period.options.length, 5);
   });
@@ -345,16 +345,77 @@ describe('NovelUp+ plugin', () => {
 
     const html = await plugin.parseChapter('story/759726165/907418396');
     assert.ok(html.includes('<h2>心臓に悪い</h2>'));
-    assert.ok(html.includes('前書きの一行目<br />前書きの二行目'));
-    assert.ok(html.includes('本文の一行目<br /><br />本文の二行目'));
+    assert.ok(html.includes('<p>前書きの一行目</p>\n<p>前書きの二行目</p>'));
+    assert.ok(
+      html.includes('<p>本文の一行目</p>\n<p><br /></p>\n<p>本文の二行目'),
+    );
     assert.ok(
       html.includes(
         '<ruby><rb>漢字</rb><rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>',
       ),
     );
-    assert.ok(html.includes('src="https://novelup.plus/uploads/1/2.jpg"'));
-    assert.ok(html.includes('後書きの一行目<br />後書きの二行目'));
+    assert.ok(
+      html.includes(
+        '<p><span class="illust"><img src="https://novelup.plus/uploads/1/2.jpg" alt="挿絵"></span></p>',
+      ),
+    );
+    assert.ok(html.includes('<p>後書きの一行目</p>\n<p>後書きの二行目</p>'));
+    assert.ok(!html.includes('<p><p>'));
     assert.ok(!html.includes('stamp/8007.png'));
+  });
+
+  it('splits <br>, CRLF, and mixed blocks into distinct <p> paragraphs without breaking ruby, tags, or Japanese indents', async () => {
+    const mixedEpisodeHtml = `
+<html>
+<body>
+  <div class="episode_title"><h1>テスト話</h1></div>
+  <div class="content">
+    <p id="episode_content">
+
+\u3000第一段落<br>
+第二段落<br /><br />第三段落\r\n\r\n\r\n\r\n第四段落<ruby>
+  <rb>魔法</rb><rt>まほう</rt>
+</ruby>
+<img
+  src="/uploads/9/9.png"
+  alt="絵"
+/>
+
+    </p>
+  </div>
+</body>
+</html>
+`;
+    const { plugin } = await createPluginWithRoutes({
+      'https://novelup.plus/story/1/2': makeResponse(mixedEpisodeHtml),
+    });
+
+    const html = await plugin.parseChapter('story/1/2');
+    assert.ok(html.includes('<p>\u3000第一段落</p>'));
+    assert.ok(html.includes('<p>第二段落</p>'));
+    assert.ok(html.includes('<p>第三段落</p>'));
+    assert.ok(
+      html.includes(
+        '<p>\u3000第一段落</p>\n<p>第二段落</p>\n<p><br /></p>\n<p>第三段落</p>',
+      ),
+    );
+    // Multiple consecutive blank lines are capped at two spacer paragraphs
+    assert.ok(
+      html.includes(
+        '<p>第三段落</p>\n<p><br /></p>\n<p><br /></p>\n<p>第四段落<ruby>',
+      ),
+    );
+    // Multi-line ruby and img tags stay intact inside single <p> blocks
+    assert.ok(
+      html.includes(
+        '<p><img src="https://novelup.plus/uploads/9/9.png" alt="絵"></p>',
+      ),
+    );
+    // No leading or trailing blank spacer paragraph inside episode_content
+    assert.ok(!html.includes('<div class="episode_content"><p><br /></p>'));
+    assert.ok(!html.includes('<p><br /></p></div>'));
+    // No nested <p><p>
+    assert.ok(!html.includes('<p><p>'));
   });
 
   it('detects AWS WAF challenges and directs user to WebView', async () => {
