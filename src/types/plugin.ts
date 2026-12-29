@@ -68,6 +68,42 @@ export namespace Plugin {
     body?: string;
   };
 
+  export type PluginSettingOption = {
+    label: string;
+    value: string;
+  };
+
+  export type TextSetting = {
+    value: string;
+    label: string;
+    type?: 'Text';
+  };
+
+  export type SwitchSetting = {
+    value: boolean;
+    label: string;
+    type: 'Switch';
+  };
+
+  export type SelectSetting = {
+    value: string;
+    label: string;
+    type: 'Select';
+    options: PluginSettingOption[];
+  };
+
+  export type CheckboxGroupSetting = {
+    value: string[];
+    label: string;
+    type: 'CheckboxGroup';
+    options: PluginSettingOption[];
+  };
+
+  export type PluginSetting =
+    TextSetting | SwitchSetting | SelectSetting | CheckboxGroupSetting;
+
+  export type PluginSettings = Record<string, PluginSetting>;
+
   export type PluginBase = {
     id: string;
     name: string;
@@ -83,6 +119,7 @@ export namespace Plugin {
     site: string;
     imageRequestInit?: ImageRequestInit;
     filters?: Filters;
+    pluginSettings?: PluginSettings;
     version: string;
     //flag indicates whether access to LocalStorage, SesesionStorage is required.
     webStorageUtilized?: boolean;

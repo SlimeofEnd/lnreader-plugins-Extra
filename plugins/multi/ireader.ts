@@ -11,9 +11,14 @@ const PAGE_SIZE = 24;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
 const STORAGE_CUSTOM_REPOS = 'custom_repos_v1';
-const STORAGE_REPO_MODE = 'repo_mode_v1';
-const STORAGE_SAVE_ENABLED = 'save_entries_enabled_v1';
 const STORAGE_SAVED_ENTRIES = 'saved_entries_v1';
+
+// Native LNReader Plugin Details -> Settings keys (read/written by host UI via Storage(pluginId))
+const SETTING_REPOS = 'repositories';
+const SETTING_REPO_MODE = 'repoMode';
+const SETTING_LANGUAGES = 'languages';
+const SETTING_NSFW_FILTER = 'nsfwFilter';
+const SETTING_SAVE_ENTRIES = 'saveEntries';
 
 const HEADERS = {
   Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
@@ -145,32 +150,45 @@ function getDefaultRepo(): NormalizedRepo {
 }
 
 function getSavedRepos(): NormalizedRepo[] {
-  const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
-  if (!Array.isArray(raw)) {
-    return [];
-  }
   const result: NormalizedRepo[] = [];
   const seen: Record<string, boolean> = {};
-  for (const item of raw) {
-    let parsed: NormalizedRepo | null = null;
-    if (typeof item === 'string') {
-      parsed = parseRepoInput(item);
-    } else if (
-      item &&
-      typeof item === 'object' &&
-      typeof (item as { indexUrl?: unknown }).indexUrl === 'string'
-    ) {
-      parsed = parseRepoInput((item as { indexUrl: string }).indexUrl);
-    } else if (
-      item &&
-      typeof item === 'object' &&
-      typeof (item as { baseUrl?: unknown }).baseUrl === 'string'
-    ) {
-      parsed = parseRepoInput((item as { baseUrl: string }).baseUrl);
+
+  // 1. URLs entered via native LNReader Plugin Settings -> "Repositories"
+  const settingRaw = safeStorageGet<unknown>(SETTING_REPOS);
+  if (typeof settingRaw === 'string') {
+    for (const tok of splitRepoInputs(settingRaw)) {
+      const parsed = parseRepoInput(tok);
+      if (parsed && !seen[parsed.baseUrl]) {
+        seen[parsed.baseUrl] = true;
+        result.push(parsed);
+      }
     }
-    if (parsed && !seen[parsed.baseUrl]) {
-      seen[parsed.baseUrl] = true;
-      result.push(parsed);
+  }
+
+  // 2. URLs saved via the Browse Filter drawer
+  const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      let parsed: NormalizedRepo | null = null;
+      if (typeof item === 'string') {
+        parsed = parseRepoInput(item);
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { indexUrl?: unknown }).indexUrl === 'string'
+      ) {
+        parsed = parseRepoInput((item as { indexUrl: string }).indexUrl);
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { baseUrl?: unknown }).baseUrl === 'string'
+      ) {
+        parsed = parseRepoInput((item as { baseUrl: string }).baseUrl);
+      }
+      if (parsed && !seen[parsed.baseUrl]) {
+        seen[parsed.baseUrl] = true;
+        result.push(parsed);
+      }
     }
   }
   return result;
@@ -178,6 +196,37 @@ function getSavedRepos(): NormalizedRepo[] {
 
 function saveRepos(repos: NormalizedRepo[]): void {
   safeStorageSet(STORAGE_CUSTOM_REPOS, repos);
+  safeStorageSet(SETTING_REPOS, repos.map(r => r.indexUrl).join(', '));
+}
+
+function getRepoMode(): string {
+  const mode = safeStorageGet<unknown>(SETTING_REPO_MODE);
+  if (mode === 'saved' || mode === 'default' || mode === 'use') {
+    return mode;
+  }
+  return 'use';
+}
+
+function getSelectedLanguages(): string[] {
+  const raw = safeStorageGet<unknown>(SETTING_LANGUAGES);
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim().toLowerCase());
+    }
+  }
+  return out;
+}
+
+function getDefaultNsfwFilter(): string {
+  const val = safeStorageGet<unknown>(SETTING_NSFW_FILTER);
+  if (val === 'sfw' || val === 'nsfw' || val === 'all') {
+    return val;
+  }
+  return 'all';
 }
 
 function getRepoIndexUrl(
@@ -195,13 +244,16 @@ function getRepoIndexUrl(
 }
 
 function getActiveRepos(mode: string): NormalizedRepo[] {
+  const def = getDefaultRepo();
+  if (mode === 'default') {
+    return [def];
+  }
   const saved = getSavedRepos();
   if (mode === 'saved') {
     return saved;
   }
   const list: NormalizedRepo[] = [];
   const seen: Record<string, boolean> = {};
-  const def = getDefaultRepo();
   for (const r of saved) {
     if (!seen[r.baseUrl]) {
       seen[r.baseUrl] = true;
@@ -247,7 +299,7 @@ function clearSavedEntries(): void {
 }
 
 function isSaveEnabled(): boolean {
-  return safeStorageGet<unknown>(STORAGE_SAVE_ENABLED) === true;
+  return safeStorageGet<unknown>(SETTING_SAVE_ENTRIES) === true;
 }
 
 function isSafeFilename(value: string): boolean {
@@ -488,7 +540,59 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   name = 'IReader Repo Directory';
   icon = 'src/multi/ireader/icon.png';
   site = GITHUB_REPO_URL;
-  version = '1.1.0';
+  version = '1.2.0';
+
+  pluginSettings = {
+    repositories: {
+      type: 'Text',
+      label: 'Repositories (URLs separated by comma or space)',
+      value: '',
+    },
+    repoMode: {
+      type: 'Select',
+      label: 'Select repositories',
+      value: 'use',
+      options: [
+        { label: 'Default + Saved Repos', value: 'use' },
+        { label: 'Saved Repos Only', value: 'saved' },
+        { label: 'Default Repo Only', value: 'default' },
+      ],
+    },
+    languages: {
+      type: 'CheckboxGroup',
+      label: 'Filter by language (empty = all)',
+      value: [],
+      options: [
+        { label: 'English (en)', value: 'en' },
+        { label: 'Multi (multi)', value: 'multi' },
+        { label: 'Arabic (ar)', value: 'ar' },
+        { label: 'Spanish (es)', value: 'es' },
+        { label: 'French (fr)', value: 'fr' },
+        { label: 'Indonesian (in)', value: 'in' },
+        { label: 'Japanese (jp)', value: 'jp' },
+        { label: 'Portuguese (pt)', value: 'pt' },
+        { label: 'Russian (ru)', value: 'ru' },
+        { label: 'Turkish (tu)', value: 'tu' },
+        { label: 'Ukrainian (uk)', value: 'uk' },
+        { label: 'Chinese (zh)', value: 'zh' },
+      ],
+    },
+    nsfwFilter: {
+      type: 'Select',
+      label: 'Content rating (NSFW)',
+      value: 'all',
+      options: [
+        { label: 'All (SFW + NSFW)', value: 'all' },
+        { label: 'SFW Only', value: 'sfw' },
+        { label: 'NSFW Only', value: 'nsfw' },
+      ],
+    },
+    saveEntries: {
+      type: 'Switch',
+      label: 'Save viewed entries privately (metadata only)',
+      value: false,
+    },
+  } satisfies Plugin.PluginSettings;
 
   filters = {
     customRepo: {
@@ -567,14 +671,15 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   private async handleRepoAction(
     rawCustomRepo: string,
     repoAction: string,
+    persistMode: boolean,
   ): Promise<string> {
     if (repoAction === 'clearSaved') {
       clearSavedEntries();
-      return safeStorageGet<string>(STORAGE_REPO_MODE) || 'use';
+      return getRepoMode();
     }
     if (repoAction === 'clear') {
       saveRepos([]);
-      safeStorageSet(STORAGE_REPO_MODE, 'use');
+      safeStorageSet(SETTING_REPO_MODE, 'use');
       return 'use';
     }
     const tokens = splitRepoInputs(rawCustomRepo);
@@ -593,9 +698,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       }
       const remaining = getSavedRepos().filter(r => !toRemove[r.baseUrl]);
       saveRepos(remaining);
-      return remaining.length > 0
-        ? safeStorageGet<string>(STORAGE_REPO_MODE) || 'use'
-        : 'use';
+      return remaining.length > 0 ? getRepoMode() : 'use';
     }
 
     if (tokens.length > 0) {
@@ -626,20 +729,30 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       saveRepos(updated);
     }
 
-    const mode = repoAction === 'saved' ? 'saved' : 'use';
-    safeStorageSet(STORAGE_REPO_MODE, mode);
-    return mode;
+    if (persistMode) {
+      const nextMode =
+        repoAction === 'saved' || repoAction === 'default' ? repoAction : 'use';
+      safeStorageSet(SETTING_REPO_MODE, nextMode);
+      return nextMode;
+    }
+    return getRepoMode();
   }
 
   private matchesFilters(
     ext: IReaderExtension,
     langFilter: string,
+    selectedLangs: string[],
     nsfwFilter: string,
   ): boolean {
     if (!(ext.pkg || '').trim()) {
       return false;
     }
-    if (langFilter !== 'any' && (ext.lang || '').toLowerCase() !== langFilter) {
+    const code = (ext.lang || '').toLowerCase();
+    if (langFilter !== 'any') {
+      if (code !== langFilter) {
+        return false;
+      }
+    } else if (selectedLangs.length > 0 && selectedLangs.indexOf(code) === -1) {
       return false;
     }
     if (nsfwFilter === 'sfw' && ext.nsfw) {
@@ -660,11 +773,23 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       options && options.filters
         ? (options.filters as unknown as Record<string, unknown>)
         : undefined;
+    const hasRepoAction = Boolean(
+      rawFilters &&
+      Object.prototype.hasOwnProperty.call(rawFilters, 'repoAction'),
+    );
+    const hasNsfwFilter = Boolean(
+      rawFilters && Object.prototype.hasOwnProperty.call(rawFilters, 'nsfw'),
+    );
     const customRepoRaw = readFilterValue(rawFilters, 'customRepo', '');
-    const repoAction = readFilterValue(rawFilters, 'repoAction', 'use');
+    const repoAction = hasRepoAction
+      ? readFilterValue(rawFilters, 'repoAction', 'use')
+      : getRepoMode();
     const view = readFilterValue(rawFilters, 'view', 'all');
     const langFilter = readFilterValue(rawFilters, 'lang', 'any').toLowerCase();
-    const nsfwFilter = readFilterValue(rawFilters, 'nsfw', 'all').toLowerCase();
+    const selectedLangs = getSelectedLanguages();
+    const nsfwFilter = hasNsfwFilter
+      ? readFilterValue(rawFilters, 'nsfw', 'all').toLowerCase()
+      : getDefaultNsfwFilter();
     const sortBy =
       options && options.showLatestNovels
         ? 'code'
@@ -674,12 +799,16 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       Object.prototype.hasOwnProperty.call(rawFilters, 'saveEntries')
     ) {
       safeStorageSet(
-        STORAGE_SAVE_ENABLED,
+        SETTING_SAVE_ENTRIES,
         readBoolFilter(rawFilters, 'saveEntries', false),
       );
     }
 
-    const mode = await this.handleRepoAction(customRepoRaw, repoAction);
+    const mode = await this.handleRepoAction(
+      customRepoRaw,
+      repoAction,
+      hasRepoAction,
+    );
 
     if (view === 'saved') {
       const savedMap = getSavedEntries();
@@ -689,7 +818,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
         if (
           entry &&
           entry.ext &&
-          this.matchesFilters(entry.ext, langFilter, nsfwFilter)
+          this.matchesFilters(entry.ext, langFilter, selectedLangs, nsfwFilter)
         ) {
           savedRecords.push({
             repo: entry.repo,
@@ -707,7 +836,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     const repos = getActiveRepos(mode);
     if (repos.length === 0) {
       throw new Error(
-        'No custom IReader repositories are saved yet. Paste a repo URL (e.g. https://raw.githubusercontent.com/IReaderorg/IReader-extensions/repov2/) into "Add / Custom Repo URL(s)" and tap Filter.',
+        'No custom IReader repositories are saved yet. Add a repo URL in Plugin Settings → Repositories (or paste it into "Add / Custom Repo URL(s)" in Filters).',
       );
     }
 
@@ -722,7 +851,9 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
         loadedAny = true;
         const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
         for (const ext of items) {
-          if (!this.matchesFilters(ext, langFilter, nsfwFilter)) {
+          if (
+            !this.matchesFilters(ext, langFilter, selectedLangs, nsfwFilter)
+          ) {
             continue;
           }
           const key = buildEntryKey(repo.baseUrl, (ext.pkg || '').trim());
@@ -752,7 +883,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     const safePage = pageNo > 0 ? pageNo : 1;
     const query = (searchTerm || '').trim().toLowerCase();
     const terms = query ? query.split(/\s+/).filter(Boolean) : [];
-    const mode = safeStorageGet<string>(STORAGE_REPO_MODE) || 'use';
+    const mode = getRepoMode();
     const repos = getActiveRepos(mode);
     const activeRepos = repos.length > 0 ? repos : [getDefaultRepo()];
     const matches: RepoExtRecord[] = [];

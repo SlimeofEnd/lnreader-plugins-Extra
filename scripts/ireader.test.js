@@ -139,7 +139,13 @@ describe('IReader Repo Directory plugin', () => {
       plugin.site,
       'https://github.com/IReaderorg/IReader-extensions',
     );
-    assert.equal(plugin.version, '1.1.0');
+    assert.equal(plugin.version, '1.2.0');
+    assert.ok(plugin.pluginSettings);
+    assert.equal(plugin.pluginSettings.repositories.type, 'Text');
+    assert.equal(plugin.pluginSettings.repoMode.type, 'Select');
+    assert.equal(plugin.pluginSettings.languages.type, 'CheckboxGroup');
+    assert.equal(plugin.pluginSettings.nsfwFilter.type, 'Select');
+    assert.equal(plugin.pluginSettings.saveEntries.type, 'Switch');
     assert.ok(plugin.filters.customRepo);
     assert.ok(plugin.filters.repoAction);
     assert.ok(plugin.filters.view);
@@ -147,6 +153,26 @@ describe('IReader Repo Directory plugin', () => {
     assert.ok(plugin.filters.nsfw);
     assert.ok(plugin.filters.sort);
     assert.ok(plugin.filters.saveEntries);
+  });
+
+  it('honors values written by LNReader Plugin Settings screen directly in @libs/storage', async () => {
+    const mem = createMemoryStorage();
+    // Simulate LNReader PluginDetailsScreen saving settings to Storage('ireader')
+    mem.set('repositories', CUSTOM_REPO_BASE + 'index.min.json');
+    mem.set('repoMode', 'saved');
+    mem.set('languages', ['en']);
+    const plugin = await createPlugin(undefined, PLUGIN_PATH, mem);
+    const list = await plugin.popularNovels(1);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'CustomSite [EN] [CUSTOM]');
+
+    // Switching repoMode to default + nsfwFilter to nsfw filters default repo
+    mem.set('repoMode', 'default');
+    mem.set('languages', []);
+    mem.set('nsfwFilter', 'nsfw');
+    const nsfwDefault = await plugin.popularNovels(1);
+    assert.equal(nsfwDefault.length, 1);
+    assert.equal(nsfwDefault[0].name, 'ArchiveOfOurOwn [EN] [NSFW]');
   });
 
   it('lists, filters by lang/nsfw, sorts by code, and handles missing options', async () => {
@@ -309,7 +335,7 @@ describe('IReader Repo Directory plugin', () => {
     if (fs.existsSync(COMPILED_PLUGIN_PATH)) {
       const compiled = await createPlugin(undefined, COMPILED_PLUGIN_PATH);
       assert.equal(compiled.id, 'ireader');
-      assert.equal(compiled.version, '1.1.0');
+      assert.equal(compiled.version, '1.2.0');
     }
   });
 });

@@ -178,12 +178,38 @@ describe('Shosetsu Repo Directory plugin', () => {
     assert.equal(plugin.name, 'Shosetsu Repo Directory');
     assert.equal(plugin.icon, 'src/multi/shosetsu/icon.png');
     assert.equal(plugin.site, 'https://shosetsu.app/');
-    assert.equal(plugin.version, '1.1.0');
+    assert.equal(plugin.version, '1.2.0');
+    assert.ok(plugin.pluginSettings);
+    assert.equal(plugin.pluginSettings.repositories.type, 'Text');
+    assert.equal(plugin.pluginSettings.repoMode.type, 'Select');
+    assert.equal(plugin.pluginSettings.languages.type, 'CheckboxGroup');
+    assert.equal(plugin.pluginSettings.showIds.type, 'Switch');
+    assert.equal(plugin.pluginSettings.cacheScripts.type, 'Switch');
     assert.ok(plugin.filters.customRepo);
     assert.ok(plugin.filters.repoAction);
     assert.ok(plugin.filters.entryType);
     assert.ok(plugin.filters.lang);
     assert.ok(plugin.filters.cacheScripts);
+  });
+
+  it('honors values written by LNReader Plugin Settings screen directly in @libs/storage', async () => {
+    const mem = createMemoryStorage();
+    // Simulate LNReader PluginDetailsScreen saving settings to Storage('shosetsu')
+    mem.set('repositories', CUSTOM_REPO_BASE + 'index.json');
+    mem.set('repoMode', 'saved');
+    mem.set('languages', ['en']);
+    mem.set('showIds', true);
+    const plugin = await createPlugin({}, PLUGIN_PATH, mem);
+    const list = await plugin.popularNovels(1);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'CustomSource [EN] (#999) [CUSTOM]');
+
+    // Switching repoMode to default ignores saved repos
+    mem.set('repoMode', 'default');
+    mem.set('languages', ['ja']);
+    const jaDefault = await plugin.popularNovels(1);
+    assert.equal(jaDefault.length, 1);
+    assert.equal(jaDefault[0].name, 'Syosetsu [JA] (#3)');
   });
 
   it('lists scripts, rewrites 403 gitlab.io icons, and tolerates missing options', async () => {
@@ -380,7 +406,7 @@ describe('Shosetsu Repo Directory plugin', () => {
     if (fs.existsSync(COMPILED_PLUGIN_PATH)) {
       const compiled = await createPlugin({}, COMPILED_PLUGIN_PATH);
       assert.equal(compiled.id, 'shosetsu');
-      assert.equal(compiled.version, '1.1.0');
+      assert.equal(compiled.version, '1.2.0');
     }
   });
 });

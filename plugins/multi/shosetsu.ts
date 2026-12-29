@@ -10,9 +10,14 @@ const PAGE_SIZE = 24;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
 const STORAGE_CUSTOM_REPOS = 'custom_repos_v1';
-const STORAGE_REPO_MODE = 'repo_mode_v1';
-const STORAGE_CACHE_ENABLED = 'cache_scripts_enabled_v1';
 const STORAGE_CACHED_SCRIPTS = 'cached_scripts_v1';
+
+// Native LNReader Plugin Details -> Settings keys (read/written by host UI via Storage(pluginId))
+const SETTING_REPOS = 'repositories';
+const SETTING_REPO_MODE = 'repoMode';
+const SETTING_LANGUAGES = 'languages';
+const SETTING_SHOW_IDS = 'showIds';
+const SETTING_CACHE_SCRIPTS = 'cacheScripts';
 
 const HEADERS = {
   Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
@@ -192,32 +197,45 @@ function getRepoIndexUrl(
 }
 
 function getSavedRepos(): NormalizedRepo[] {
-  const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
-  if (!Array.isArray(raw)) {
-    return [];
-  }
   const result: NormalizedRepo[] = [];
   const seen: Record<string, boolean> = {};
-  for (const item of raw) {
-    let parsed: NormalizedRepo | null = null;
-    if (typeof item === 'string') {
-      parsed = parseRepoInput(item);
-    } else if (
-      item &&
-      typeof item === 'object' &&
-      typeof (item as { indexUrl?: unknown }).indexUrl === 'string'
-    ) {
-      parsed = parseRepoInput((item as { indexUrl: string }).indexUrl);
-    } else if (
-      item &&
-      typeof item === 'object' &&
-      typeof (item as { baseUrl?: unknown }).baseUrl === 'string'
-    ) {
-      parsed = parseRepoInput((item as { baseUrl: string }).baseUrl);
+
+  // 1. URLs entered via native LNReader Plugin Settings -> "Repositories"
+  const settingRaw = safeStorageGet<unknown>(SETTING_REPOS);
+  if (typeof settingRaw === 'string') {
+    for (const tok of splitRepoInputs(settingRaw)) {
+      const parsed = parseRepoInput(tok);
+      if (parsed && !seen[parsed.baseUrl]) {
+        seen[parsed.baseUrl] = true;
+        result.push(parsed);
+      }
     }
-    if (parsed && !seen[parsed.baseUrl]) {
-      seen[parsed.baseUrl] = true;
-      result.push(parsed);
+  }
+
+  // 2. URLs saved via the Browse Filter drawer
+  const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      let parsed: NormalizedRepo | null = null;
+      if (typeof item === 'string') {
+        parsed = parseRepoInput(item);
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { indexUrl?: unknown }).indexUrl === 'string'
+      ) {
+        parsed = parseRepoInput((item as { indexUrl: string }).indexUrl);
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { baseUrl?: unknown }).baseUrl === 'string'
+      ) {
+        parsed = parseRepoInput((item as { baseUrl: string }).baseUrl);
+      }
+      if (parsed && !seen[parsed.baseUrl]) {
+        seen[parsed.baseUrl] = true;
+        result.push(parsed);
+      }
     }
   }
   return result;
@@ -225,6 +243,33 @@ function getSavedRepos(): NormalizedRepo[] {
 
 function saveRepos(repos: NormalizedRepo[]): void {
   safeStorageSet(STORAGE_CUSTOM_REPOS, repos);
+  safeStorageSet(SETTING_REPOS, repos.map(r => r.indexUrl).join(', '));
+}
+
+function getRepoMode(): string {
+  const mode = safeStorageGet<unknown>(SETTING_REPO_MODE);
+  if (mode === 'saved' || mode === 'default' || mode === 'use') {
+    return mode;
+  }
+  return 'use';
+}
+
+function getSelectedLanguages(): string[] {
+  const raw = safeStorageGet<unknown>(SETTING_LANGUAGES);
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim().toLowerCase());
+    }
+  }
+  return out;
+}
+
+function getShowIds(): boolean {
+  return safeStorageGet<unknown>(SETTING_SHOW_IDS) === true;
 }
 
 function getCachedScripts(): Record<string, PrivateCachedEntry> {
@@ -250,8 +295,7 @@ function clearCachedScripts(): void {
 }
 
 function isCacheEnabled(): boolean {
-  const val = safeStorageGet<unknown>(STORAGE_CACHE_ENABLED);
-  return val === true;
+  return safeStorageGet<unknown>(SETTING_CACHE_SCRIPTS) === true;
 }
 
 function isSafeSegment(value: string): boolean {
@@ -564,13 +608,16 @@ function matchesSearch(haystack: string, terms: string[]): boolean {
 }
 
 function getActiveRepos(mode: string): NormalizedRepo[] {
+  const def = getDefaultRepo();
+  if (mode === 'default') {
+    return [def];
+  }
   const saved = getSavedRepos();
   if (mode === 'saved') {
     return saved;
   }
   const list: NormalizedRepo[] = [];
   const seen: Record<string, boolean> = {};
-  const def = getDefaultRepo();
   for (const r of saved) {
     if (!seen[r.baseUrl]) {
       seen[r.baseUrl] = true;
@@ -583,12 +630,70 @@ function getActiveRepos(mode: string): NormalizedRepo[] {
   return list;
 }
 
+function matchesLanguageSelection(
+  lang: string,
+  langFilter: string,
+  selectedLangs: string[],
+): boolean {
+  const code = (lang || 'all').toLowerCase();
+  if (langFilter !== 'any') {
+    return code === langFilter;
+  }
+  if (selectedLangs.length === 0) {
+    return true;
+  }
+  return selectedLangs.indexOf(code) !== -1;
+}
+
 class ShosetsuRepoDirectory implements Plugin.PluginBase {
   id = 'shosetsu';
   name = 'Shosetsu Repo Directory';
   icon = 'src/multi/shosetsu/icon.png';
   site = SITE_URL;
-  version = '1.1.0';
+  version = '1.2.0';
+
+  pluginSettings = {
+    repositories: {
+      type: 'Text',
+      label: 'Repositories (URLs separated by comma or space)',
+      value: '',
+    },
+    repoMode: {
+      type: 'Select',
+      label: 'Select repositories',
+      value: 'use',
+      options: [
+        { label: 'Default + Saved Repos', value: 'use' },
+        { label: 'Saved Repos Only', value: 'saved' },
+        { label: 'Default Repo Only', value: 'default' },
+      ],
+    },
+    languages: {
+      type: 'CheckboxGroup',
+      label: 'Filter by language (empty = all)',
+      value: [],
+      options: [
+        { label: 'Multi (all)', value: 'all' },
+        { label: 'English (en)', value: 'en' },
+        { label: 'Japanese (ja)', value: 'ja' },
+        { label: 'Russian (ru)', value: 'ru' },
+        { label: 'French (fr)', value: 'fr' },
+        { label: 'Spanish (es)', value: 'es' },
+        { label: 'Portuguese (pt)', value: 'pt' },
+        { label: 'Arabic (ar)', value: 'ar' },
+      ],
+    },
+    showIds: {
+      type: 'Switch',
+      label: 'Show extension IDs on the list',
+      value: false,
+    },
+    cacheScripts: {
+      type: 'Switch',
+      label: 'Save viewed .lua scripts privately (in-app cache)',
+      value: false,
+    },
+  } satisfies Plugin.PluginSettings;
 
   filters = {
     customRepo: {
@@ -647,6 +752,8 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     repoUrl: string,
     entryType: string,
     langFilter: string,
+    selectedLangs: string[],
+    showIds: boolean,
     isCustomRepo: boolean,
   ): Plugin.NovelItem[] {
     const items: Plugin.NovelItem[] = [];
@@ -661,13 +768,15 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
         if (!fileName || !isSafeSegment(fileName) || !isSafeSegment(lang)) {
           continue;
         }
-        if (langFilter !== 'any' && lang.toLowerCase() !== langFilter) {
+        if (!matchesLanguageSelection(lang, langFilter, selectedLangs)) {
           continue;
         }
         const label = (s.name || fileName).trim();
         const suffix = lang ? ' [' + lang.toUpperCase() + ']' : '';
+        const idTag =
+          showIds && s.id !== undefined ? ' (#' + String(s.id) + ')' : '';
         items.push({
-          name: label + suffix + repoTag,
+          name: label + suffix + idTag + repoTag,
           path: encodeNovelPath({
             repo: repoUrl,
             kind: 'script',
@@ -685,7 +794,10 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
         if (!libName || !isSafeSegment(libName)) {
           continue;
         }
-        if (entryType === 'all' && langFilter !== 'any') {
+        if (
+          entryType === 'all' &&
+          (langFilter !== 'any' || selectedLangs.length > 0)
+        ) {
           continue;
         }
         items.push({
@@ -703,7 +815,10 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     return items;
   }
 
-  private buildCachedListItems(langFilter: string): Plugin.NovelItem[] {
+  private buildCachedListItems(
+    langFilter: string,
+    selectedLangs: string[],
+  ): Plugin.NovelItem[] {
     const cached = getCachedScripts();
     const keys = Object.keys(cached);
     const items: Plugin.NovelItem[] = [];
@@ -714,8 +829,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       }
       if (
         entry.kind === 'script' &&
-        langFilter !== 'any' &&
-        entry.lang.toLowerCase() !== langFilter
+        !matchesLanguageSelection(entry.lang, langFilter, selectedLangs)
       ) {
         continue;
       }
@@ -747,14 +861,15 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
   private async handleRepoAction(
     rawCustomRepo: string,
     repoAction: string,
+    persistMode: boolean,
   ): Promise<string> {
     if (repoAction === 'clearCache') {
       clearCachedScripts();
-      return safeStorageGet<string>(STORAGE_REPO_MODE) || 'use';
+      return getRepoMode();
     }
     if (repoAction === 'clear') {
       saveRepos([]);
-      safeStorageSet(STORAGE_REPO_MODE, 'use');
+      safeStorageSet(SETTING_REPO_MODE, 'use');
       return 'use';
     }
     const tokens = splitRepoInputs(rawCustomRepo);
@@ -773,9 +888,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       }
       const remaining = getSavedRepos().filter(r => !toRemove[r.baseUrl]);
       saveRepos(remaining);
-      return remaining.length > 0
-        ? safeStorageGet<string>(STORAGE_REPO_MODE) || 'use'
-        : 'use';
+      return remaining.length > 0 ? getRepoMode() : 'use';
     }
 
     if (tokens.length > 0) {
@@ -806,9 +919,13 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       saveRepos(updated);
     }
 
-    const mode = repoAction === 'saved' ? 'saved' : 'use';
-    safeStorageSet(STORAGE_REPO_MODE, mode);
-    return mode;
+    if (persistMode) {
+      const nextMode =
+        repoAction === 'saved' || repoAction === 'default' ? repoAction : 'use';
+      safeStorageSet(SETTING_REPO_MODE, nextMode);
+      return nextMode;
+    }
+    return getRepoMode();
   }
 
   async popularNovels(
@@ -820,24 +937,36 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       options && options.filters
         ? (options.filters as unknown as Record<string, unknown>)
         : undefined;
+    const hasRepoAction = Boolean(
+      rawFilters &&
+      Object.prototype.hasOwnProperty.call(rawFilters, 'repoAction'),
+    );
     const customRepoRaw = readFilterValue(rawFilters, 'customRepo', '');
-    const repoAction = readFilterValue(rawFilters, 'repoAction', 'use');
+    const repoAction = hasRepoAction
+      ? readFilterValue(rawFilters, 'repoAction', 'use')
+      : getRepoMode();
     const entryType = readFilterValue(rawFilters, 'entryType', 'scripts');
     const langFilter = readFilterValue(rawFilters, 'lang', 'any').toLowerCase();
+    const selectedLangs = getSelectedLanguages();
+    const showIds = getShowIds();
     if (
       rawFilters &&
       Object.prototype.hasOwnProperty.call(rawFilters, 'cacheScripts')
     ) {
       safeStorageSet(
-        STORAGE_CACHE_ENABLED,
+        SETTING_CACHE_SCRIPTS,
         readBoolFilter(rawFilters, 'cacheScripts', false),
       );
     }
 
-    const mode = await this.handleRepoAction(customRepoRaw, repoAction);
+    const mode = await this.handleRepoAction(
+      customRepoRaw,
+      repoAction,
+      hasRepoAction,
+    );
 
     if (entryType === 'cached') {
-      const cachedItems = this.buildCachedListItems(langFilter);
+      const cachedItems = this.buildCachedListItems(langFilter, selectedLangs);
       const start = (safePage - 1) * PAGE_SIZE;
       return cachedItems.slice(start, start + PAGE_SIZE);
     }
@@ -845,7 +974,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     const repos = getActiveRepos(mode);
     if (repos.length === 0) {
       throw new Error(
-        'No custom Shosetsu repositories are saved yet. Paste a repo URL (e.g. https://gitlab.com/shosetsuorg/extensions/-/raw/dev/) into "Add / Custom Repo URL(s)" and tap Filter.',
+        'No custom Shosetsu repositories are saved yet. Add a repo URL in Plugin Settings → Repositories (or paste it into "Add / Custom Repo URL(s)" in Filters).',
       );
     }
 
@@ -864,6 +993,8 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
           repo.baseUrl,
           entryType,
           langFilter,
+          selectedLangs,
+          showIds,
           isCustom,
         );
         for (const item of repoItems) {
@@ -903,7 +1034,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     const safePage = pageNo > 0 ? pageNo : 1;
     const query = (searchTerm || '').trim().toLowerCase();
     const terms = query ? query.split(/\s+/).filter(Boolean) : [];
-    const mode = safeStorageGet<string>(STORAGE_REPO_MODE) || 'use';
+    const mode = getRepoMode();
     const repos = getActiveRepos(mode);
     const activeRepos = repos.length > 0 ? repos : [getDefaultRepo()];
     const results: Plugin.NovelItem[] = [];
