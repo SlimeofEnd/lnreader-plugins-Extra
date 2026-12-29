@@ -197,7 +197,7 @@ describe('NovelUp+ plugin', () => {
     assert.equal(plugin.name, 'NovelUp+');
     assert.equal(plugin.site, 'https://novelup.plus/');
     assert.equal(plugin.icon, 'src/jp/novelup/icon.png');
-    assert.equal(plugin.version, '1.0.2');
+    assert.equal(plugin.version, '1.0.3');
     assert.ok(plugin.filters.genre.options.length >= 15);
     assert.equal(plugin.filters.period.options.length, 5);
   });
@@ -446,6 +446,229 @@ describe('NovelUp+ plugin', () => {
     );
     assert.ok(!html.includes('<span>'));
     assert.ok(!html.includes('<div'));
+  });
+
+  it('preserves paragraphs on Tadami/Jsoup-style cheerio shims where clone()/html()/$.html() collapse newlines', async () => {
+    const cheerio = await import('cheerio');
+    const collapseWs = s =>
+      typeof s === 'string' ? s.replace(/[ \t\r\n]+/g, ' ') : s;
+
+    // Mimics Tadami's NovelJsRuntime.kt + NovelJsDomStore.kt:
+    // - Element.html() / Element.outerHtml() / clone() use Jsoup prettyPrint(true),
+    //   which collapses raw `\n` inside `<p>` into single spaces.
+    // - contents().toArray() exposes raw TextNode.wholeText via `node.data` and
+    //   uses opaque `{ handle, type, tagName, name, attribs }` objects.
+    const tadamiCheerio = {
+      load(html) {
+        const real$ = cheerio.load(html);
+        const nodes = [];
+        const wrapHandle = h => {
+          const el = real$(nodes[h]);
+          const api = {
+            length: nodes[h] ? 1 : 0,
+            _handles: nodes[h] ? [h] : [],
+            first: () => wrapHandle(h),
+            text: () => el.text(),
+            html: () => collapseWs(el.html() || ''),
+            attr: (name, val) =>
+              val === undefined ? el.attr(name) : (el.attr(name, val), api),
+            find: sel => {
+              const found = el.find(sel).toArray();
+              const ids = found.map(n => {
+                nodes.push(n);
+                return nodes.length - 1;
+              });
+              return wrapMulti(ids);
+            },
+            contents: () => {
+              const kids = el.contents().toArray();
+              const ids = kids.map(n => {
+                nodes.push(n);
+                return nodes.length - 1;
+              });
+              return wrapMulti(ids);
+            },
+            clone: () => {
+              const outer = collapseWs(real$.html(el) || '');
+              const cloned$ = cheerio.load(outer);
+              const root = cloned$('html')[0];
+              nodes.push(root);
+              return wrapHandle(nodes.length - 1);
+            },
+          };
+          return api;
+        };
+        const wrapMulti = ids => {
+          const api = {
+            length: ids.length,
+            _handles: ids,
+            first: () => (ids.length ? wrapHandle(ids[0]) : wrapMulti([])),
+            text: () => ids.map(i => real$(nodes[i]).text()).join(''),
+            html: () =>
+              ids.length ? collapseWs(real$(nodes[ids[0]]).html() || '') : null,
+            attr: (name, val) => {
+              if (!ids.length) return val === undefined ? undefined : api;
+              const firstEl = real$(nodes[ids[0]]);
+              if (val === undefined) return firstEl.attr(name);
+              firstEl.attr(name, val);
+              return api;
+            },
+            hasClass: cls =>
+              ids.length ? real$(nodes[ids[0]]).hasClass(cls) : false,
+            each: fn => {
+              ids.forEach((id, idx) => {
+                const w = wrapHandle(id);
+                fn.call(w, idx, w);
+              });
+              return api;
+            },
+            toArray: () =>
+              ids.map(id => {
+                const n = nodes[id];
+                const isText = n.type === 'text';
+                const tagName = isText ? '' : n.name || '';
+                const obj = {
+                  handle: id,
+                  type: isText ? 'text' : tagName ? 'tag' : 'comment',
+                  tagName,
+                  name: tagName,
+                  attribs: isText ? {} : { ...(n.attribs || {}) },
+                };
+                if (isText) obj.data = n.data;
+                return obj;
+              }),
+            contents: () => {
+              const out = [];
+              ids.forEach(id => {
+                real$(nodes[id])
+                  .contents()
+                  .toArray()
+                  .forEach(n => {
+                    nodes.push(n);
+                    out.push(nodes.length - 1);
+                  });
+              });
+              return wrapMulti(out);
+            },
+            remove: () => {
+              ids.forEach(id => real$(nodes[id]).remove());
+              return api;
+            },
+            find: sel => {
+              const out = [];
+              ids.forEach(id => {
+                real$(nodes[id])
+                  .find(sel)
+                  .toArray()
+                  .forEach(n => {
+                    nodes.push(n);
+                    out.push(nodes.length - 1);
+                  });
+              });
+              return wrapMulti(out);
+            },
+          };
+          return api;
+        };
+        const $ = selector => {
+          if (typeof selector === 'string') {
+            const ids = real$(selector)
+              .toArray()
+              .map(n => {
+                nodes.push(n);
+                return nodes.length - 1;
+              });
+            return wrapMulti(ids);
+          }
+          if (selector && typeof selector.handle === 'number') {
+            return wrapHandle(selector.handle);
+          }
+          return wrapMulti([]);
+        };
+        $.html = sel => {
+          if (sel && sel._handles && sel._handles.length) {
+            return collapseWs(real$.html(nodes[sel._handles[0]]) || '');
+          }
+          if (sel && typeof sel.handle === 'number') {
+            return collapseWs(real$.html(nodes[sel.handle]) || '');
+          }
+          return collapseWs(real$.html() || '');
+        };
+        return $;
+      },
+    };
+
+    const tadamiPlugin = await loadPluginInstance(PLUGIN_PATH, {
+      overrides: {
+        cheerio: tadamiCheerio,
+        '@libs/fetch': {
+          fetchApi: async url => {
+            if (url === 'https://novelup.plus/story/702598705/121320991') {
+              return makeResponse(`
+<html><body>
+  <div class="episode_title"><h1>●016 フレームギア演習・実技</h1></div>
+  <div class="content">
+    <p id="episode_content">「油断していると怪我をしますよ」
+
+\u3000丸い卵が横倒しに並んだようなフレームユニットの前で、ソフィ先生が私たちに注意を促す。
+\u3000フレームギアを仮想空間で擬似的に操縦できるフレームユニットの中は、『<ruby><rb>機導者</rb><rp>(</rp><rt>トルーパー</rt><rp>)</rp></ruby>』となるのだ。
+
+\u3000フレームユニットが置かれているこの訓練室はかなり広い。</p>
+  </div>
+</body></html>`);
+            }
+            if (url === 'https://novelup.plus/story/702598705') {
+              return makeResponse(TOC_PAGE_1);
+            }
+            return makeResponse('Not Found', 404);
+          },
+        },
+      },
+    });
+
+    const html = await tadamiPlugin.parseChapter('story/702598705/121320991');
+    assert.equal(
+      html,
+      [
+        '<h2>●016 フレームギア演習・実技</h2>',
+        '<p>「油断していると怪我をしますよ」</p>',
+        '<p><br /></p>',
+        '<p>\u3000丸い卵が横倒しに並んだようなフレームユニットの前で、ソフィ先生が私たちに注意を促す。</p>',
+        '<p>\u3000フレームギアを仮想空間で擬似的に操縦できるフレームユニットの中は、『<ruby><rb>機導者</rb><rp>(</rp><rt>トルーパー</rt><rp>)</rp></ruby>』となるのだ。</p>',
+        '<p><br /></p>',
+        '<p>\u3000フレームユニットが置かれているこの訓練室はかなり広い。</p>',
+      ].join('\n'),
+    );
+
+    const novel = await tadamiPlugin.parseNovel('story/702598705');
+    assert.equal(novel.summary, '医療現場のドタバタ、しんみり、ホラー\n二行目');
+  });
+
+  it('preserves blank <p><br></p> spacers and unwraps multiline spans starting with <ruby>', async () => {
+    const htmlFixture = `
+<html><body>
+  <div class="episode_title"><h1>テスト</h1></div>
+  <div id="episode_content">
+    <p>一行目</p>
+    <p><br></p>
+    <p><span><ruby><rb>機導者</rb><rp>(</rp><rt>トルーパー</rt><rp>)</rp></ruby>の訓練。<br>\u3000次の行。</span></p>
+  </div>
+</body></html>`;
+    const { plugin } = await createPluginWithRoutes({
+      'https://novelup.plus/story/1/9': makeResponse(htmlFixture),
+    });
+
+    const html = await plugin.parseChapter('story/1/9');
+    assert.equal(
+      html,
+      [
+        '<h2>テスト</h2>',
+        '<p>一行目</p>',
+        '<p><br /></p>',
+        '<p><ruby><rb>機導者</rb><rp>(</rp><rt>トルーパー</rt><rp>)</rp></ruby>の訓練。</p>',
+        '<p>\u3000次の行。</p>',
+      ].join('\n'),
+    );
   });
 
   it('detects AWS WAF challenges and directs user to WebView', async () => {

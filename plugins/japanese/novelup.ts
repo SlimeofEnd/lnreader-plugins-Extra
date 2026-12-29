@@ -61,7 +61,7 @@ class NovelUp implements Plugin.PluginBase {
   name = 'NovelUp+';
   icon = 'src/jp/novelup/icon.png';
   site = 'https://novelup.plus/';
-  version = '1.0.2';
+  version = '1.0.3';
 
   filters = {
     genre: {
@@ -208,17 +208,63 @@ class NovelUp implements Plugin.PluginBase {
     return novels;
   }
 
-  private extractTextWithLineBreaks($: CheerioAPI, html: string): string {
-    if (!html) return '';
-    const wrapper = loadCheerio(`<div>${html}</div>`)('div');
-    wrapper.find('script, style').remove();
-    wrapper.find('br').replaceWith('\n');
-    wrapper.find('p').each((_, p) => {
-      $(p).append('\n');
-    });
-    return wrapper
-      .text()
-      .replace(/\r\n/g, '\n')
+  private extractNodeTextWithLineBreaks(
+    $: CheerioAPI,
+    rootNode: unknown,
+  ): string {
+    const blockTags: Record<string, boolean> = {
+      p: true,
+      div: true,
+      li: true,
+      h1: true,
+      h2: true,
+      h3: true,
+      h4: true,
+      h5: true,
+      h6: true,
+      blockquote: true,
+      tr: true,
+    };
+    const skipTags: Record<string, boolean> = {
+      script: true,
+      style: true,
+      noscript: true,
+    };
+    const parts: string[] = [];
+
+    const walk = (container: ReturnType<CheerioAPI>) => {
+      const nodes = container.contents().toArray() as {
+        type?: string;
+        name?: string;
+        tagName?: string;
+        data?: string;
+      }[];
+      for (const node of nodes) {
+        if (node.type === 'text') {
+          parts.push(
+            typeof node.data === 'string' ? node.data : $(node as never).text(),
+          );
+          continue;
+        }
+        if (node.type !== 'tag') continue;
+        const tagName = (node.tagName || node.name || '').toLowerCase();
+        if (skipTags[tagName]) continue;
+        if (tagName === 'br') {
+          parts.push('\n');
+          continue;
+        }
+        walk($(node as never));
+        if (blockTags[tagName]) {
+          parts.push('\n');
+        }
+      }
+    };
+
+    walk(rootNode as ReturnType<CheerioAPI>);
+    return parts
+      .join('')
+      .replace(/&#(?:10|x0*a);|&#(?:13|x0*d);/gi, '\n')
+      .replace(/\r\n?|\u2028|\u2029|\u0085/g, '\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
   }
@@ -229,12 +275,35 @@ class NovelUp implements Plugin.PluginBase {
     }
     const stripped = fragment
       .replace(/<[^>]*>/g, '')
-      .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+      .replace(/&nbsp;|&#160;|&#x0*a0;|\u00a0/gi, ' ')
       .trim();
     return stripped.length === 0;
   }
 
-  private splitInlineHtmlIntoParagraphs(html: string): string[] {
+  private buildSafeAttrs(
+    el: ReturnType<CheerioAPI>,
+    allowed: string[],
+  ): string {
+    let attrs = '';
+    for (const name of allowed) {
+      const val = el.attr(name);
+      if (typeof val === 'string' && val.length > 0) {
+        attrs += ` ${name}="${escapeHtml(val)}"`;
+      }
+    }
+    return attrs;
+  }
+
+  private buildImgTag(el: ReturnType<CheerioAPI>): string {
+    const rawSrc = el.attr('data-src') || el.attr('src');
+    if (!rawSrc) return '';
+    const src = this.toAbsoluteUrl(rawSrc);
+    const alt = el.attr('alt');
+    const altAttr = typeof alt === 'string' ? ` alt="${escapeHtml(alt)}"` : '';
+    return `<img src="${escapeHtml(src)}"${altAttr}>`;
+  }
+
+  private splitInlineHtmlIntoLines(html: string): string[] {
     if (!html) return [];
 
     // Normalize all newline encodings (entities, CRLF, Unicode LS/PS/NEL) and `<br>` tags.
@@ -293,41 +362,116 @@ class NovelUp implements Plugin.PluginBase {
     }
     lines.push(current);
 
-    const paragraphs: string[] = [];
-    let consecutiveBlank = 0;
-    let hasContent = false;
-
-    for (const rawLine of lines) {
-      // Preserve Japanese full-width space (\u3000) indentation on content lines.
-      const trimmedLine = rawLine.replace(/^[ \t]+|[ \t]+$/g, '');
-      if (this.isEmptyParagraphHtml(trimmedLine)) {
-        if (hasContent && consecutiveBlank < 2) {
-          paragraphs.push('<p><br /></p>');
-          consecutiveBlank += 1;
-        }
-      } else {
-        paragraphs.push(`<p>${trimmedLine}</p>`);
-        consecutiveBlank = 0;
-        hasContent = true;
-      }
-    }
-
-    // Trim trailing blank spacer paragraphs.
-    while (
-      paragraphs.length > 0 &&
-      paragraphs[paragraphs.length - 1] === '<p><br /></p>'
-    ) {
-      paragraphs.pop();
-    }
-
-    return paragraphs;
+    return lines;
   }
 
-  private collectBlockParagraphs(
+  private hasHtmlLineBreak(html: string): boolean {
+    return /<br\b|<p\b|<div\b|&#(?:10|13|x0*[ad]);|[\r\n\u2028\u2029\u0085]/i.test(
+      html,
+    );
+  }
+
+  /**
+   * Walks DOM nodes via `contents().toArray()` and reads raw text from `node.data`
+   * (never calling `.clone()`, `.html()`, or `$.html()`).
+   *
+   * Jsoup-backed runtimes (such as Tadami) serialize `Element.html()` and
+   * `Element.outerHtml()` with `prettyPrint(true)`, collapsing raw `\n` inside
+   * `<p id="episode_content">` into single spaces, whereas `TextNode.wholeText`
+   * (exposed via `node.data`) preserves every raw newline verbatim.
+   */
+  private serializeInlineNode(
     $: CheerioAPI,
-    containerHtml: string,
+    node: {
+      type?: string;
+      name?: string;
+      tagName?: string;
+      data?: string;
+    },
+  ): string {
+    if (node.type === 'text') {
+      const raw =
+        typeof node.data === 'string' ? node.data : $(node as never).text();
+      return escapeHtml(raw);
+    }
+    if (node.type !== 'tag') return '';
+
+    const tagName = (node.tagName || node.name || '').toLowerCase();
+    if (
+      !tagName ||
+      tagName === 'script' ||
+      tagName === 'style' ||
+      tagName === 'noscript'
+    ) {
+      return '';
+    }
+
+    const nodeEl = $(node as never);
+    if (tagName === 'br') return '<br />';
+    if (tagName === 'hr') return '<hr />';
+    if (tagName === 'img') return this.buildImgTag(nodeEl);
+
+    const children = nodeEl.contents().toArray() as {
+      type?: string;
+      name?: string;
+      tagName?: string;
+      data?: string;
+    }[];
+    let inner = '';
+    for (const child of children) {
+      inner += this.serializeInlineNode($, child);
+    }
+
+    if (
+      tagName === 'ruby' ||
+      tagName === 'rb' ||
+      tagName === 'rt' ||
+      tagName === 'rp' ||
+      tagName === 'rtc'
+    ) {
+      return `<${tagName}>${inner}</${tagName}>`;
+    }
+    if (tagName === 'a') {
+      const rawHref = nodeEl.attr('href');
+      const hrefAttr = rawHref
+        ? ` href="${escapeHtml(this.toAbsoluteUrl(rawHref))}"`
+        : '';
+      return `<a${hrefAttr}>${inner}</a>`;
+    }
+    if (tagName === 'span') {
+      if (this.hasHtmlLineBreak(inner)) {
+        return inner;
+      }
+      return `<span${this.buildSafeAttrs(nodeEl, ['class'])}>${inner}</span>`;
+    }
+    const inlineTags: Record<string, boolean> = {
+      b: true,
+      strong: true,
+      i: true,
+      em: true,
+      u: true,
+      s: true,
+      del: true,
+      ins: true,
+      sup: true,
+      sub: true,
+      small: true,
+      mark: true,
+      code: true,
+      kbd: true,
+      q: true,
+      cite: true,
+    };
+    if (inlineTags[tagName]) {
+      return `<${tagName}>${inner}</${tagName}>`;
+    }
+    return inner;
+  }
+
+  private collectParagraphsFromContainer(
+    $: CheerioAPI,
+    section: ReturnType<CheerioAPI>,
   ): string[] {
-    const wrapper = loadCheerio(`<div>${containerHtml}</div>`)('div').first();
     const blockTags: Record<string, boolean> = {
       p: true,
       div: true,
@@ -349,60 +493,196 @@ class NovelUp implements Plugin.PluginBase {
       p: true,
       div: true,
     };
+    const skipTags: Record<string, boolean> = {
+      script: true,
+      style: true,
+      noscript: true,
+    };
 
     const output: string[] = [];
     let inlineBuffer = '';
+    let hasContent = false;
+    let consecutiveBlank = 0;
 
-    const flushInline = () => {
-      if (!inlineBuffer) return;
-      const paras = this.splitInlineHtmlIntoParagraphs(inlineBuffer);
-      for (const p of paras) {
-        output.push(p);
+    const pushBlank = () => {
+      if (hasContent && consecutiveBlank < 2) {
+        output.push('<p><br /></p>');
+        consecutiveBlank += 1;
       }
-      inlineBuffer = '';
     };
 
-    const nodes = wrapper.contents().toArray();
-    for (const node of nodes) {
-      const nodeEl = $(node);
-      if (node.type === 'tag' && node.name) {
-        const tagName = node.name.toLowerCase();
-        if (blockTags[tagName]) {
-          flushInline();
-          if (unwrapTags[tagName]) {
-            const inner = nodeEl.html() || '';
-            const nested = this.collectBlockParagraphs($, inner);
-            for (const p of nested) {
-              output.push(p);
-            }
-          } else {
-            const outer = $.html(nodeEl);
-            if (outer) output.push(outer);
+    const pushContent = (html: string) => {
+      output.push(html);
+      consecutiveBlank = 0;
+      hasContent = true;
+    };
+
+    const flushInline = (singleBlankBlock = false) => {
+      if (!inlineBuffer) return;
+      const lines = this.splitInlineHtmlIntoLines(inlineBuffer);
+      inlineBuffer = '';
+
+      if (singleBlankBlock) {
+        let allEmpty = true;
+        for (const rawLine of lines) {
+          const trimmedLine = rawLine.replace(/^[ \t]+|[ \t]+$/g, '');
+          if (!this.isEmptyParagraphHtml(trimmedLine)) {
+            allEmpty = false;
+            break;
           }
-          continue;
         }
-        // Unwrap <span> wrappers that span multiple lines or contain <br>/block tags
-        // so emitted <p> tags stay balanced and never collapse into one wrapper.
-        if (tagName === 'span') {
-          const inner = nodeEl.html() || '';
-          const hasLineBreaks =
-            /<br\b|<p\b|<div\b|&#(?:10|13|x0*[ad]);|[\r\n\u2028\u2029\u0085]/i.test(
-              inner,
-            );
-          if (hasLineBreaks && !/<ruby\b/i.test(inner.slice(0, 10))) {
-            flushInline();
-            const nested = this.collectBlockParagraphs($, inner);
-            for (const p of nested) {
-              output.push(p);
-            }
+        if (allEmpty) {
+          pushBlank();
+          return;
+        }
+      }
+
+      for (const rawLine of lines) {
+        // Preserve Japanese full-width space (\u3000) indentation on content lines.
+        const trimmedLine = rawLine.replace(/^[ \t]+|[ \t]+$/g, '');
+        if (this.isEmptyParagraphHtml(trimmedLine)) {
+          pushBlank();
+        } else {
+          pushContent(`<p>${trimmedLine}</p>`);
+        }
+      }
+    };
+
+    const serializePreservedBlock = (
+      el: ReturnType<CheerioAPI>,
+      tagName: string,
+    ): string => {
+      if (tagName === 'hr') return '<hr />';
+      if (tagName === 'pre') {
+        const preText = el.text();
+        return preText ? `<pre>${escapeHtml(preText)}</pre>` : '';
+      }
+      const children = el.contents().toArray() as {
+        type?: string;
+        name?: string;
+        tagName?: string;
+        data?: string;
+      }[];
+      let inner = '';
+      for (const child of children) {
+        if (child.type === 'tag') {
+          const childTag = (child.tagName || child.name || '').toLowerCase();
+          if (skipTags[childTag]) continue;
+          if (
+            blockTags[childTag] ||
+            childTag === 'li' ||
+            childTag === 'tr' ||
+            childTag === 'td' ||
+            childTag === 'th' ||
+            childTag === 'thead' ||
+            childTag === 'tbody' ||
+            childTag === 'tfoot' ||
+            childTag === 'caption' ||
+            childTag === 'figcaption'
+          ) {
+            inner += serializePreservedBlock($(child as never), childTag);
             continue;
           }
         }
+        inner += this.serializeInlineNode($, child);
       }
-      const serialized = $.html(nodeEl);
-      if (serialized) inlineBuffer += serialized;
-    }
+      return inner ? `<${tagName}>${inner}</${tagName}>` : '';
+    };
+
+    const walk = (
+      container: ReturnType<CheerioAPI>,
+      insideUnwrapped = false,
+    ) => {
+      const nodes = container.contents().toArray() as {
+        type?: string;
+        name?: string;
+        tagName?: string;
+        data?: string;
+      }[];
+      let hasBlockSibling = false;
+      for (const n of nodes) {
+        if (n.type === 'tag') {
+          const nTag = (n.tagName || n.name || '').toLowerCase();
+          if (blockTags[nTag]) {
+            hasBlockSibling = true;
+            break;
+          }
+        }
+      }
+      for (const node of nodes) {
+        if (node.type === 'text') {
+          const raw =
+            typeof node.data === 'string' ? node.data : $(node as never).text();
+          // Skip formatting whitespace/newlines sitting directly between block siblings
+          // (e.g. `</p>\n  <p>`), which are HTML indentation rather than blank paragraphs.
+          if (hasBlockSibling && !raw.replace(/[ \t\r\n]+/g, '')) {
+            continue;
+          }
+          inlineBuffer += escapeHtml(raw);
+          continue;
+        }
+        if (node.type !== 'tag') continue;
+        const tagName = (node.tagName || node.name || '').toLowerCase();
+        if (!tagName || skipTags[tagName]) continue;
+
+        const nodeEl = $(node as never);
+        if (blockTags[tagName]) {
+          flushInline();
+          if (unwrapTags[tagName]) {
+            walk(nodeEl, true);
+            flushInline(true);
+          } else {
+            const blockHtml = serializePreservedBlock(nodeEl, tagName);
+            if (blockHtml) {
+              pushContent(blockHtml);
+            }
+          }
+          continue;
+        }
+
+        if (tagName === 'span') {
+          const spanChildren = nodeEl.contents().toArray() as {
+            type?: string;
+            name?: string;
+            tagName?: string;
+            data?: string;
+          }[];
+          let spanInner = '';
+          let spanHasBlock = false;
+          for (const ch of spanChildren) {
+            if (ch.type === 'tag') {
+              const chTag = (ch.tagName || ch.name || '').toLowerCase();
+              if (blockTags[chTag]) {
+                spanHasBlock = true;
+                break;
+              }
+            }
+            spanInner += this.serializeInlineNode($, ch);
+          }
+          if (spanHasBlock || this.hasHtmlLineBreak(spanInner)) {
+            flushInline();
+            walk(nodeEl, insideUnwrapped);
+            flushInline();
+          } else {
+            inlineBuffer += `<span${this.buildSafeAttrs(nodeEl, ['class'])}>${spanInner}</span>`;
+          }
+          continue;
+        }
+
+        inlineBuffer += this.serializeInlineNode($, node);
+      }
+      if (!insideUnwrapped) {
+        flushInline();
+      }
+    };
+
+    walk(section, false);
     flushInline();
+
+    // Trim trailing blank spacer paragraphs.
+    while (output.length > 0 && output[output.length - 1] === '<p><br /></p>') {
+      output.pop();
+    }
 
     return output;
   }
@@ -411,24 +691,7 @@ class NovelUp implements Plugin.PluginBase {
     const section = $(selector).first();
     if (!section.length) return '';
 
-    const clone = section.clone();
-    clone.find('script, style').remove();
-    clone.find('img').each((_, img) => {
-      const el = $(img);
-      const src = el.attr('data-src') || el.attr('src');
-      if (src) {
-        el.attr('src', this.toAbsoluteUrl(src));
-      }
-      el.removeAttr('data-src');
-      el.removeAttr('loading');
-    });
-
-    const plainText = clone.text().trim();
-    const hasImages = clone.find('img').length > 0;
-    if (!plainText && !hasImages) return '';
-
-    const rawHtml = clone.html() || '';
-    const paragraphs = this.collectBlockParagraphs($, rawHtml);
+    const paragraphs = this.collectParagraphsFromContainer($, section);
     return paragraphs.join('\n');
   }
 
@@ -507,8 +770,10 @@ class NovelUp implements Plugin.PluginBase {
       novel.author = author;
     }
 
-    const synopsisHtml = $('div.novel_synopsis').first().html() || '';
-    const summary = this.extractTextWithLineBreaks($, synopsisHtml);
+    const synopsisEl = $('div.novel_synopsis').first();
+    const summary = synopsisEl.length
+      ? this.extractNodeTextWithLineBreaks($, synopsisEl)
+      : '';
     if (summary) {
       novel.summary = summary;
     }
