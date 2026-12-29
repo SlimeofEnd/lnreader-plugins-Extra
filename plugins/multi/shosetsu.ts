@@ -9,6 +9,7 @@ const SITE_URL = 'https://shosetsu.app/';
 const PAGE_SIZE = 24;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
+// Legacy array key migrated only if SETTING_REPOS has never been written.
 const STORAGE_CUSTOM_REPOS = 'custom_repos_v1';
 const STORAGE_CACHED_SCRIPTS = 'cached_scripts_v1';
 
@@ -18,6 +19,8 @@ const SETTING_REPO_MODE = 'repoMode';
 const SETTING_LANGUAGES = 'languages';
 const SETTING_SHOW_IDS = 'showIds';
 const SETTING_CACHE_SCRIPTS = 'cacheScripts';
+
+const ERROR_PATH_PREFIX = 'error:';
 
 const HEADERS = {
   Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
@@ -78,12 +81,14 @@ type ParsedLuaHeader = {
 
 type CachedRepo = {
   fetchedAt: number;
+  resolved: NormalizedRepo;
   index: ShosetsuRepoIndex;
 };
 
 type NormalizedRepo = {
   baseUrl: string;
   indexUrl: string;
+  rawUrl?: string;
 };
 
 type DecodedNovelPath = {
@@ -148,22 +153,169 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function parseRepoInput(raw: string): NormalizedRepo | null {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) {
-    return null;
+function stripWrappingChars(raw: string): string {
+  return (raw || '')
+    .trim()
+    .replace(/^[<"'`]+/, '')
+    .replace(/[>"'`,;]+$/, '')
+    .trim();
+}
+
+function ensureTrailingSlash(url: string): string {
+  return url.charAt(url.length - 1) === '/' ? url : url + '/';
+}
+
+function buildIndexCandidates(raw: string): NormalizedRepo[] {
+  const cleanedInput = stripWrappingChars(raw);
+  if (!cleanedInput || !/^https?:\/\//i.test(cleanedInput)) {
+    return [];
   }
-  if (!/^https?:\/\//i.test(trimmed)) {
-    return null;
+  const clean = cleanedInput.replace(/[?#].*$/, '').replace(/\.git$/i, '');
+  const candidates: NormalizedRepo[] = [];
+  const seen: Record<string, boolean> = {};
+
+  function pushPair(baseUrl: string, explicitIndex?: string): void {
+    const base = ensureTrailingSlash(baseUrl);
+    if (explicitIndex) {
+      if (!seen[explicitIndex]) {
+        seen[explicitIndex] = true;
+        candidates.push({ baseUrl: base, indexUrl: explicitIndex });
+      }
+      return;
+    }
+    const idx = base + 'index.json';
+    const minIdx = base + 'index.min.json';
+    if (!seen[idx]) {
+      seen[idx] = true;
+      candidates.push({ baseUrl: base, indexUrl: idx });
+    }
+    if (!seen[minIdx]) {
+      seen[minIdx] = true;
+      candidates.push({ baseUrl: base, indexUrl: minIdx });
+    }
   }
-  const clean = trimmed.replace(/[?#].*$/, '');
+
+  // GitHub blob URL -> raw.githubusercontent.com
+  const ghBlob = clean.match(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i,
+  );
+  if (ghBlob) {
+    const rawUrl =
+      'https://raw.githubusercontent.com/' +
+      ghBlob[1] +
+      '/' +
+      ghBlob[2] +
+      '/' +
+      ghBlob[3] +
+      '/' +
+      ghBlob[4];
+    if (/\/index(?:\.min)?\.json$/i.test(rawUrl)) {
+      pushPair(rawUrl.slice(0, rawUrl.lastIndexOf('/') + 1), rawUrl);
+    } else {
+      pushPair(rawUrl);
+    }
+    return candidates;
+  }
+
+  // GitHub tree URL -> raw.githubusercontent.com
+  const ghTree = clean.match(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/tree\/([^/]+)(?:\/(.*))?$/i,
+  );
+  if (ghTree) {
+    const sub = ghTree[4] ? ghTree[4].replace(/^\/+|\/+$/g, '') + '/' : '';
+    pushPair(
+      'https://raw.githubusercontent.com/' +
+        ghTree[1] +
+        '/' +
+        ghTree[2] +
+        '/' +
+        ghTree[3] +
+        '/' +
+        sub,
+    );
+    return candidates;
+  }
+
+  // Bare GitHub repo URL -> try common Shosetsu branches
+  const ghRepo = clean.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/?$/i);
+  if (ghRepo) {
+    const branches = ['dev', 'main', 'master'];
+    for (const branch of branches) {
+      pushPair(
+        'https://raw.githubusercontent.com/' +
+          ghRepo[1] +
+          '/' +
+          ghRepo[2] +
+          '/' +
+          branch +
+          '/',
+      );
+    }
+    return candidates;
+  }
+
+  // GitLab blob URL -> /-/raw/
+  const glBlob = clean.match(
+    /^https?:\/\/gitlab\.com\/(.+?)\/-\/blob\/([^/]+)\/(.+)$/i,
+  );
+  if (glBlob) {
+    const rawUrl =
+      'https://gitlab.com/' +
+      glBlob[1] +
+      '/-/raw/' +
+      glBlob[2] +
+      '/' +
+      glBlob[3];
+    if (/\/index(?:\.min)?\.json$/i.test(rawUrl)) {
+      pushPair(rawUrl.slice(0, rawUrl.lastIndexOf('/') + 1), rawUrl);
+    } else {
+      pushPair(rawUrl);
+    }
+    return candidates;
+  }
+
+  // GitLab tree URL -> /-/raw/
+  const glTree = clean.match(
+    /^https?:\/\/gitlab\.com\/(.+?)\/-\/tree\/([^/]+)(?:\/(.*))?$/i,
+  );
+  if (glTree) {
+    const sub = glTree[3] ? glTree[3].replace(/^\/+|\/+$/g, '') + '/' : '';
+    pushPair(
+      'https://gitlab.com/' + glTree[1] + '/-/raw/' + glTree[2] + '/' + sub,
+    );
+    return candidates;
+  }
+
+  // Bare GitLab repo URL -> try common Shosetsu branches
+  const glRepo = clean.match(/^https?:\/\/gitlab\.com\/([^/]+\/[^/]+)\/?$/i);
+  if (glRepo && clean.indexOf('/-/') === -1) {
+    const branches = ['dev', 'main', 'master'];
+    for (const branch of branches) {
+      pushPair('https://gitlab.com/' + glRepo[1] + '/-/raw/' + branch + '/');
+    }
+    return candidates;
+  }
+
   if (/\/index(?:\.min)?\.json$/i.test(clean)) {
     const slash = clean.lastIndexOf('/');
-    const baseUrl = clean.slice(0, slash + 1);
-    return { baseUrl, indexUrl: clean };
+    pushPair(clean.slice(0, slash + 1), clean);
+    return candidates;
   }
-  const baseUrl = clean.charAt(clean.length - 1) === '/' ? clean : clean + '/';
-  return { baseUrl, indexUrl: baseUrl + 'index.json' };
+
+  pushPair(clean);
+  return candidates;
+}
+
+function parseRepoInput(raw: string): NormalizedRepo | null {
+  const candidates = buildIndexCandidates(raw);
+  if (candidates.length === 0) {
+    return null;
+  }
+  return {
+    baseUrl: candidates[0].baseUrl,
+    indexUrl: candidates[0].indexUrl,
+    rawUrl: stripWrappingChars(raw),
+  };
 }
 
 function splitRepoInputs(raw: string): string[] {
@@ -173,7 +325,7 @@ function splitRepoInputs(raw: string): string[] {
   }
   return trimmed
     .split(/[\s,;]+/)
-    .map(part => part.trim())
+    .map(stripWrappingChars)
     .filter(Boolean);
 }
 
@@ -200,7 +352,7 @@ function getSavedRepos(): NormalizedRepo[] {
   const result: NormalizedRepo[] = [];
   const seen: Record<string, boolean> = {};
 
-  // 1. URLs entered via native LNReader Plugin Settings -> "Repositories"
+  // Single source of truth: SETTING_REPOS if it has ever been set (even to '').
   const settingRaw = safeStorageGet<unknown>(SETTING_REPOS);
   if (typeof settingRaw === 'string') {
     for (const tok of splitRepoInputs(settingRaw)) {
@@ -210,9 +362,10 @@ function getSavedRepos(): NormalizedRepo[] {
         result.push(parsed);
       }
     }
+    return result;
   }
 
-  // 2. URLs saved via the Browse Filter drawer
+  // Legacy migration fallback when SETTING_REPOS has never been saved yet.
   const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
   if (Array.isArray(raw)) {
     for (const item of raw) {
@@ -302,7 +455,10 @@ function isSafeSegment(value: string): boolean {
   if (!value || value.indexOf('..') !== -1) {
     return false;
   }
-  return /^[A-Za-z0-9._\s()-]+$/.test(value);
+  if (value.indexOf('/') !== -1 || value.indexOf('\\') !== -1) {
+    return false;
+  }
+  return value.indexOf('\0') === -1;
 }
 
 function rewriteIconUrl(imageURL: string | undefined, repoUrl: string): string {
@@ -406,33 +562,70 @@ async function fetchRepoText(url: string): Promise<string> {
   return body;
 }
 
-async function getRepoIndex(
-  repo: NormalizedRepo,
-  bypassCache?: boolean,
+async function fetchAndParseShosetsuIndex(
+  candidate: NormalizedRepo,
 ): Promise<ShosetsuRepoIndex> {
-  const cached = repoCache[repo.indexUrl];
-  const now = Date.now();
-  if (!bypassCache && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
-    return cached.index;
-  }
-  const raw = await fetchRepoText(repo.indexUrl);
+  const raw = await fetchRepoText(candidate.indexUrl);
   let parsed: ShosetsuRepoIndex;
   try {
     parsed = JSON.parse(raw) as ShosetsuRepoIndex;
   } catch {
     throw new Error(
-      'Shosetsu repository returned invalid JSON from ' + repo.indexUrl + '.',
+      'Shosetsu repository returned invalid JSON from ' +
+        candidate.indexUrl +
+        '.',
     );
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(
       'Shosetsu repository index.json is empty or malformed (' +
-        repo.indexUrl +
+        candidate.indexUrl +
         ').',
     );
   }
-  repoCache[repo.indexUrl] = { fetchedAt: now, index: parsed };
+  if (!Array.isArray(parsed.scripts) && !Array.isArray(parsed.libraries)) {
+    throw new Error(
+      'JSON at ' +
+        candidate.indexUrl +
+        ' does not contain "scripts" or "libraries" (not a Shosetsu repo index).',
+    );
+  }
   return parsed;
+}
+
+async function getRepoIndex(
+  repo: NormalizedRepo,
+  bypassCache?: boolean,
+): Promise<{ index: ShosetsuRepoIndex; resolved: NormalizedRepo }> {
+  const cacheKey = repo.rawUrl || repo.indexUrl;
+  const cached = repoCache[cacheKey];
+  const now = Date.now();
+  if (!bypassCache && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
+    return { index: cached.index, resolved: cached.resolved };
+  }
+
+  const candidates = buildIndexCandidates(repo.rawUrl || repo.indexUrl);
+  const tryList = candidates.length > 0 ? candidates : [repo];
+  let lastErr: Error | undefined;
+
+  for (const candidate of tryList) {
+    try {
+      const index = await fetchAndParseShosetsuIndex(candidate);
+      repoCache[cacheKey] = { fetchedAt: now, resolved: candidate, index };
+      repoCache[candidate.indexUrl] = {
+        fetchedAt: now,
+        resolved: candidate,
+        index,
+      };
+      return { index, resolved: candidate };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw (
+    lastErr || new Error('Failed to load Shosetsu repository: ' + repo.indexUrl)
+  );
 }
 
 function getDefaultRepo(): NormalizedRepo {
@@ -645,17 +838,41 @@ function matchesLanguageSelection(
   return selectedLangs.indexOf(code) !== -1;
 }
 
+function makeErrorItem(repoUrl: string, message: string): Plugin.NovelItem {
+  const payload = JSON.stringify({ repo: repoUrl, message });
+  return {
+    name: '[REPO ERROR] ' + repoUrl.replace(/^https?:\/\//i, ''),
+    path: ERROR_PATH_PREFIX + encodeURIComponent(payload),
+  };
+}
+
+function sortItemsWithCustomFirst(items: Plugin.NovelItem[]): void {
+  items.sort(function (a, b) {
+    const aErr = a.path.indexOf(ERROR_PATH_PREFIX) === 0 ? 0 : 1;
+    const bErr = b.path.indexOf(ERROR_PATH_PREFIX) === 0 ? 0 : 1;
+    if (aErr !== bErr) return aErr - bErr;
+    const aCustom = a.name.indexOf('[CUSTOM]') !== -1 ? 0 : 1;
+    const bCustom = b.name.indexOf('[CUSTOM]') !== -1 ? 0 : 1;
+    if (aCustom !== bCustom) return aCustom - bCustom;
+    const la = a.name.toLowerCase();
+    const lb = b.name.toLowerCase();
+    if (la < lb) return -1;
+    if (la > lb) return 1;
+    return 0;
+  });
+}
+
 class ShosetsuRepoDirectory implements Plugin.PluginBase {
   id = 'shosetsu';
   name = 'Shosetsu Repo Directory';
   icon = 'src/multi/shosetsu/icon.png';
   site = SITE_URL;
-  version = '1.2.0';
+  version = '1.3.0';
 
   pluginSettings = {
     repositories: {
       type: 'Text',
-      label: 'Repositories (URLs separated by comma or space)',
+      label: 'Repositories (URLs, press Done to save)',
       value: '',
     },
     repoMode: {
@@ -704,10 +921,12 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     repoAction: {
       type: FilterTypes.Picker,
       label: 'Manage Repositories',
-      value: 'use',
+      value: 'follow',
       options: [
+        { label: 'Follow Plugin Settings', value: 'follow' },
         { label: 'Use Default + Saved Repos', value: 'use' },
         { label: 'Use Saved Repos Only', value: 'saved' },
+        { label: 'Default Repo Only', value: 'default' },
         { label: 'Remove Entered Repo URL(s)', value: 'remove' },
         { label: 'Clear All Saved Repos', value: 'clear' },
         { label: 'Clear Private Script Cache', value: 'clearCache' },
@@ -729,7 +948,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       label: 'Language',
       value: 'any',
       options: [
-        { label: 'All Languages', value: 'any' },
+        { label: 'All / Use Plugin Settings', value: 'any' },
         { label: 'Multi (all)', value: 'all' },
         { label: 'English (en)', value: 'en' },
         { label: 'Japanese (ja)', value: 'ja' },
@@ -742,7 +961,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     },
     cacheScripts: {
       type: FilterTypes.Switch,
-      label: 'Save Viewed Scripts Privately (in-app cache)',
+      label: 'Save Viewed Scripts Privately (this session)',
       value: false,
     },
   } satisfies Filters;
@@ -861,7 +1080,6 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
   private async handleRepoAction(
     rawCustomRepo: string,
     repoAction: string,
-    persistMode: boolean,
   ): Promise<string> {
     if (repoAction === 'clearCache') {
       clearCachedScripts();
@@ -881,9 +1099,8 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       }
       const toRemove: Record<string, boolean> = {};
       for (const tok of tokens) {
-        const parsed = parseRepoInput(tok);
-        if (parsed) {
-          toRemove[parsed.baseUrl] = true;
+        for (const cand of buildIndexCandidates(tok)) {
+          toRemove[cand.baseUrl] = true;
         }
       }
       const remaining = getSavedRepos().filter(r => !toRemove[r.baseUrl]);
@@ -904,27 +1121,31 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
           throw new Error(
             'Invalid Shosetsu repository URL "' +
               tok +
-              '". Use an https:// URL pointing to the repo folder or index.json.',
+              '". Use an https:// URL pointing to the repo folder, GitLab/GitHub URL, or index.json.',
           );
         }
-        // Validate the newly entered repo immediately before saving it privately.
-        await getRepoIndex(parsed, true);
-        if (!byBase[parsed.baseUrl]) {
-          byBase[parsed.baseUrl] = parsed;
-          updated.unshift(parsed);
+        // Validate & auto-resolve GitLab/GitHub URLs or index.min.json before saving.
+        const loaded = await getRepoIndex(parsed, true);
+        const resolved = loaded.resolved;
+        if (!byBase[resolved.baseUrl]) {
+          byBase[resolved.baseUrl] = resolved;
+          updated.unshift(resolved);
         } else {
-          byBase[parsed.baseUrl].indexUrl = parsed.indexUrl;
+          byBase[resolved.baseUrl].indexUrl = resolved.indexUrl;
         }
       }
       saveRepos(updated);
     }
 
-    if (persistMode) {
-      const nextMode =
-        repoAction === 'saved' || repoAction === 'default' ? repoAction : 'use';
-      safeStorageSet(SETTING_REPO_MODE, nextMode);
-      return nextMode;
+    if (
+      repoAction === 'saved' ||
+      repoAction === 'default' ||
+      repoAction === 'use'
+    ) {
+      safeStorageSet(SETTING_REPO_MODE, repoAction);
+      return repoAction;
     }
+    // 'follow' or unspecified: NEVER overwrite the user's Plugin Settings!
     return getRepoMode();
   }
 
@@ -937,33 +1158,19 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       options && options.filters
         ? (options.filters as unknown as Record<string, unknown>)
         : undefined;
-    const hasRepoAction = Boolean(
-      rawFilters &&
-      Object.prototype.hasOwnProperty.call(rawFilters, 'repoAction'),
-    );
     const customRepoRaw = readFilterValue(rawFilters, 'customRepo', '');
-    const repoAction = hasRepoAction
-      ? readFilterValue(rawFilters, 'repoAction', 'use')
-      : getRepoMode();
+    const repoAction = readFilterValue(rawFilters, 'repoAction', 'follow');
     const entryType = readFilterValue(rawFilters, 'entryType', 'scripts');
     const langFilter = readFilterValue(rawFilters, 'lang', 'any').toLowerCase();
     const selectedLangs = getSelectedLanguages();
     const showIds = getShowIds();
-    if (
-      rawFilters &&
-      Object.prototype.hasOwnProperty.call(rawFilters, 'cacheScripts')
-    ) {
-      safeStorageSet(
-        SETTING_CACHE_SCRIPTS,
-        readBoolFilter(rawFilters, 'cacheScripts', false),
-      );
+
+    // Never overwrite Plugin Settings cacheScripts with default filter `false`.
+    if (readBoolFilter(rawFilters, 'cacheScripts', false)) {
+      safeStorageSet(SETTING_CACHE_SCRIPTS, true);
     }
 
-    const mode = await this.handleRepoAction(
-      customRepoRaw,
-      repoAction,
-      hasRepoAction,
-    );
+    const mode = await this.handleRepoAction(customRepoRaw, repoAction);
 
     if (entryType === 'cached') {
       const cachedItems = this.buildCachedListItems(langFilter, selectedLangs);
@@ -974,7 +1181,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     const repos = getActiveRepos(mode);
     if (repos.length === 0) {
       throw new Error(
-        'No custom Shosetsu repositories are saved yet. Add a repo URL in Plugin Settings → Repositories (or paste it into "Add / Custom Repo URL(s)" in Filters).',
+        'No custom Shosetsu repositories are saved yet. Paste a repo URL in Plugin Settings → Repositories (and press Done on keyboard), or in Browse → Filter → "Add / Custom Repo URL(s)".',
       );
     }
 
@@ -985,12 +1192,13 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
 
     for (const repo of repos) {
       try {
-        const index = await getRepoIndex(repo);
+        const loaded = await getRepoIndex(repo);
         loadedAny = true;
-        const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
+        const resolvedBase = loaded.resolved.baseUrl;
+        const isCustom = resolvedBase !== DEFAULT_REPO_URL;
         const repoItems = this.buildListItems(
-          index,
-          repo.baseUrl,
+          loaded.index,
+          resolvedBase,
           entryType,
           langFilter,
           selectedLangs,
@@ -1004,7 +1212,12 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
           }
         }
       } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err));
+        const errObj = err instanceof Error ? err : new Error(String(err));
+        lastError = errObj;
+        // Surface failed custom repo loudly instead of silently dropping it.
+        if (repo.baseUrl !== DEFAULT_REPO_URL) {
+          items.push(makeErrorItem(repo.indexUrl, errObj.message));
+        }
       }
     }
 
@@ -1014,13 +1227,7 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
 
     const showLatest = Boolean(options && options.showLatestNovels);
     if (!showLatest) {
-      items.sort(function (a, b) {
-        const la = a.name.toLowerCase();
-        const lb = b.name.toLowerCase();
-        if (la < lb) return -1;
-        if (la > lb) return 1;
-        return 0;
-      });
+      sortItemsWithCustomFirst(items);
     }
 
     const start = (safePage - 1) * PAGE_SIZE;
@@ -1044,12 +1251,13 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
 
     for (const repo of activeRepos) {
       try {
-        const index = await getRepoIndex(repo);
+        const loaded = await getRepoIndex(repo);
         loadedAny = true;
-        const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
+        const resolvedBase = loaded.resolved.baseUrl;
+        const isCustom = resolvedBase !== DEFAULT_REPO_URL;
         const repoTag = isCustom ? ' [CUSTOM]' : '';
 
-        for (const s of index.scripts || []) {
+        for (const s of loaded.index.scripts || []) {
           const fileName = (s.fileName || s.name || '').trim();
           const lang = (s.lang || 'all').trim();
           if (!fileName || !isSafeSegment(fileName) || !isSafeSegment(lang)) {
@@ -1064,12 +1272,12 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
             String(s.id || ''),
             s.ver || '',
             s.type || '',
-            repo.baseUrl,
+            resolvedBase,
             isCustom ? 'custom [custom]' : '',
           ].join(' ');
           if (terms.length === 0 || matchesSearch(haystack, terms)) {
             const path = encodeNovelPath({
-              repo: repo.baseUrl,
+              repo: resolvedBase,
               kind: 'script',
               lang,
               name: fileName,
@@ -1084,13 +1292,13 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
                   ']' +
                   repoTag,
                 path,
-                cover: rewriteIconUrl(s.imageURL, repo.baseUrl) || undefined,
+                cover: rewriteIconUrl(s.imageURL, resolvedBase) || undefined,
               });
             }
           }
         }
 
-        for (const lib of index.libraries || []) {
+        for (const lib of loaded.index.libraries || []) {
           const libName = (lib.name || '').trim();
           if (!libName || !isSafeSegment(libName)) {
             continue;
@@ -1102,11 +1310,11 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
             libName,
             lib.ver || '',
             lib.ver ? 'v' + lib.ver : '',
-            repo.baseUrl,
+            resolvedBase,
           ].join(' ');
           if (terms.length === 0 || matchesSearch(haystack, terms)) {
             const path = encodeNovelPath({
-              repo: repo.baseUrl,
+              repo: resolvedBase,
               kind: 'lib',
               lang: 'lib',
               name: libName,
@@ -1133,19 +1341,37 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
       throw lastError;
     }
 
-    results.sort(function (a, b) {
-      const la = a.name.toLowerCase();
-      const lb = b.name.toLowerCase();
-      if (la < lb) return -1;
-      if (la > lb) return 1;
-      return 0;
-    });
+    sortItemsWithCustomFirst(results);
 
     const start = (safePage - 1) * PAGE_SIZE;
     return results.slice(start, start + PAGE_SIZE);
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+    if (novelPath.indexOf(ERROR_PATH_PREFIX) === 0) {
+      const payload = JSON.parse(
+        decodeURIComponent(novelPath.slice(ERROR_PATH_PREFIX.length)),
+      ) as { repo: string; message: string };
+      return {
+        path: novelPath,
+        name: 'Repository Error',
+        status: NovelStatus.Unknown,
+        summary:
+          'Could not load Shosetsu repository:\n' +
+          payload.repo +
+          '\n\nError: ' +
+          payload.message +
+          '\n\nDouble-check the URL points to a valid Shosetsu repository (GitLab/GitHub repo URL, raw folder URL, or index.json URL).',
+        chapters: [
+          {
+            name: 'Error Details',
+            path: novelPath,
+            chapterNumber: 1,
+          },
+        ],
+      };
+    }
+
     const info = decodeNovelPath(novelPath);
     const savedRepos = getSavedRepos();
     const indexUrl = getRepoIndexUrl(info.repo, savedRepos);
@@ -1153,7 +1379,8 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
     let index: ShosetsuRepoIndex | undefined;
 
     try {
-      index = await getRepoIndex({ baseUrl: info.repo, indexUrl });
+      const loaded = await getRepoIndex({ baseUrl: info.repo, indexUrl });
+      index = loaded.index;
     } catch (err) {
       if (!cachedEntry) {
         throw err;
@@ -1308,6 +1535,27 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
+    if (chapterPath.indexOf(ERROR_PATH_PREFIX) === 0) {
+      const payload = JSON.parse(
+        decodeURIComponent(chapterPath.slice(ERROR_PATH_PREFIX.length)),
+      ) as { repo: string; message: string };
+      return (
+        '<h2>Repository Load Failed</h2>' +
+        '<p><strong>URL:</strong> ' +
+        escapeHtml(payload.repo) +
+        '</p>' +
+        '<p><strong>Error:</strong> ' +
+        escapeHtml(payload.message) +
+        '</p>' +
+        '<p>Supported formats include:</p><ul>' +
+        '<li><code>https://gitlab.com/shosetsuorg/extensions/-/raw/dev/</code></li>' +
+        '<li><code>https://gitlab.com/shosetsuorg/extensions</code></li>' +
+        '<li><code>https://github.com/user/repo</code> or <code>/tree/branch</code></li>' +
+        '<li><code>https://raw.githubusercontent.com/user/repo/branch/index.json</code></li>' +
+        '</ul>'
+      );
+    }
+
     const decoded = decodeChapterPath(chapterPath);
     const info = decoded.info;
     const savedRepos = getSavedRepos();
@@ -1318,7 +1566,8 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
 
     let index: ShosetsuRepoIndex | undefined;
     try {
-      index = await getRepoIndex({ baseUrl: info.repo, indexUrl });
+      const loaded = await getRepoIndex({ baseUrl: info.repo, indexUrl });
+      index = loaded.index;
     } catch (err) {
       if (!cachedEntry) {
         throw err;
@@ -1567,6 +1816,9 @@ class ShosetsuRepoDirectory implements Plugin.PluginBase {
   }
 
   resolveUrl(path: string, isNovel?: boolean): string {
+    if (path.indexOf(ERROR_PATH_PREFIX) === 0) {
+      return SITE_URL;
+    }
     try {
       if (isNovel) {
         return buildScriptSourceUrl(decodeNovelPath(path));

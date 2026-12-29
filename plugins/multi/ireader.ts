@@ -10,6 +10,7 @@ const GITHUB_REPO_URL = 'https://github.com/IReaderorg/IReader-extensions';
 const PAGE_SIZE = 24;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
+// Legacy array key migrated only if SETTING_REPOS has never been written.
 const STORAGE_CUSTOM_REPOS = 'custom_repos_v1';
 const STORAGE_SAVED_ENTRIES = 'saved_entries_v1';
 
@@ -19,6 +20,8 @@ const SETTING_REPO_MODE = 'repoMode';
 const SETTING_LANGUAGES = 'languages';
 const SETTING_NSFW_FILTER = 'nsfwFilter';
 const SETTING_SAVE_ENTRIES = 'saveEntries';
+
+const ERROR_PATH_PREFIX = 'error:';
 
 const HEADERS = {
   Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
@@ -56,10 +59,12 @@ type IReaderExtension = {
 type NormalizedRepo = {
   baseUrl: string;
   indexUrl: string;
+  rawUrl?: string;
 };
 
 type CachedIReaderRepo = {
   fetchedAt: number;
+  resolved: NormalizedRepo;
   items: IReaderExtension[];
 };
 
@@ -111,19 +116,158 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function parseRepoInput(raw: string): NormalizedRepo | null {
-  const trimmed = (raw || '').trim();
-  if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
-    return null;
+function stripWrappingChars(raw: string): string {
+  return (raw || '')
+    .trim()
+    .replace(/^[<"'`]+/, '')
+    .replace(/[>"'`,;]+$/, '')
+    .trim();
+}
+
+function ensureTrailingSlash(url: string): string {
+  return url.charAt(url.length - 1) === '/' ? url : url + '/';
+}
+
+function buildIndexCandidates(raw: string): NormalizedRepo[] {
+  const cleanedInput = stripWrappingChars(raw);
+  if (!cleanedInput || !/^https?:\/\//i.test(cleanedInput)) {
+    return [];
   }
-  const clean = trimmed.replace(/[?#].*$/, '');
+  const clean = cleanedInput.replace(/[?#].*$/, '').replace(/\.git$/i, '');
+  const candidates: NormalizedRepo[] = [];
+  const seen: Record<string, boolean> = {};
+
+  function pushPair(baseUrl: string, explicitIndex?: string): void {
+    const base = ensureTrailingSlash(baseUrl);
+    if (explicitIndex) {
+      if (!seen[explicitIndex]) {
+        seen[explicitIndex] = true;
+        candidates.push({ baseUrl: base, indexUrl: explicitIndex });
+      }
+      return;
+    }
+    const minIdx = base + 'index.min.json';
+    const idx = base + 'index.json';
+    if (!seen[idx]) {
+      seen[idx] = true;
+      candidates.push({ baseUrl: base, indexUrl: idx });
+    }
+    if (!seen[minIdx]) {
+      seen[minIdx] = true;
+      candidates.push({ baseUrl: base, indexUrl: minIdx });
+    }
+  }
+
+  // GitHub blob URL -> raw.githubusercontent.com
+  const ghBlob = clean.match(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i,
+  );
+  if (ghBlob) {
+    const rawUrl =
+      'https://raw.githubusercontent.com/' +
+      ghBlob[1] +
+      '/' +
+      ghBlob[2] +
+      '/' +
+      ghBlob[3] +
+      '/' +
+      ghBlob[4];
+    if (/\/index(?:\.min)?\.json$/i.test(rawUrl)) {
+      pushPair(rawUrl.slice(0, rawUrl.lastIndexOf('/') + 1), rawUrl);
+    } else {
+      pushPair(rawUrl);
+    }
+    return candidates;
+  }
+
+  // GitHub tree URL -> raw.githubusercontent.com
+  const ghTree = clean.match(
+    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/tree\/([^/]+)(?:\/(.*))?$/i,
+  );
+  if (ghTree) {
+    const sub = ghTree[4] ? ghTree[4].replace(/^\/+|\/+$/g, '') + '/' : '';
+    pushPair(
+      'https://raw.githubusercontent.com/' +
+        ghTree[1] +
+        '/' +
+        ghTree[2] +
+        '/' +
+        ghTree[3] +
+        '/' +
+        sub,
+    );
+    return candidates;
+  }
+
+  // Bare GitHub repo URL -> try common IReader branches
+  const ghRepo = clean.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/?$/i);
+  if (ghRepo) {
+    const branches = ['repov2', 'repo', 'main', 'master'];
+    for (const branch of branches) {
+      pushPair(
+        'https://raw.githubusercontent.com/' +
+          ghRepo[1] +
+          '/' +
+          ghRepo[2] +
+          '/' +
+          branch +
+          '/',
+      );
+    }
+    return candidates;
+  }
+
+  // GitLab blob/tree/repo URLs
+  const glBlob = clean.match(
+    /^https?:\/\/gitlab\.com\/(.+?)\/-\/blob\/([^/]+)\/(.+)$/i,
+  );
+  if (glBlob) {
+    const rawUrl =
+      'https://gitlab.com/' +
+      glBlob[1] +
+      '/-/raw/' +
+      glBlob[2] +
+      '/' +
+      glBlob[3];
+    if (/\/index(?:\.min)?\.json$/i.test(rawUrl)) {
+      pushPair(rawUrl.slice(0, rawUrl.lastIndexOf('/') + 1), rawUrl);
+    } else {
+      pushPair(rawUrl);
+    }
+    return candidates;
+  }
+
+  const glTree = clean.match(
+    /^https?:\/\/gitlab\.com\/(.+?)\/-\/tree\/([^/]+)(?:\/(.*))?$/i,
+  );
+  if (glTree) {
+    const sub = glTree[3] ? glTree[3].replace(/^\/+|\/+$/g, '') + '/' : '';
+    pushPair(
+      'https://gitlab.com/' + glTree[1] + '/-/raw/' + glTree[2] + '/' + sub,
+    );
+    return candidates;
+  }
+
   if (/\/index(?:\.min)?\.json$/i.test(clean)) {
     const slash = clean.lastIndexOf('/');
-    const baseUrl = clean.slice(0, slash + 1);
-    return { baseUrl, indexUrl: clean };
+    pushPair(clean.slice(0, slash + 1), clean);
+    return candidates;
   }
-  const baseUrl = clean.charAt(clean.length - 1) === '/' ? clean : clean + '/';
-  return { baseUrl, indexUrl: baseUrl + 'index.json' };
+
+  pushPair(clean);
+  return candidates;
+}
+
+function parseRepoInput(raw: string): NormalizedRepo | null {
+  const candidates = buildIndexCandidates(raw);
+  if (candidates.length === 0) {
+    return null;
+  }
+  return {
+    baseUrl: candidates[0].baseUrl,
+    indexUrl: candidates[0].indexUrl,
+    rawUrl: stripWrappingChars(raw),
+  };
 }
 
 function splitRepoInputs(raw: string): string[] {
@@ -133,7 +277,7 @@ function splitRepoInputs(raw: string): string[] {
   }
   return trimmed
     .split(/[\s,;]+/)
-    .map(part => part.trim())
+    .map(stripWrappingChars)
     .filter(Boolean);
 }
 
@@ -153,7 +297,7 @@ function getSavedRepos(): NormalizedRepo[] {
   const result: NormalizedRepo[] = [];
   const seen: Record<string, boolean> = {};
 
-  // 1. URLs entered via native LNReader Plugin Settings -> "Repositories"
+  // Single source of truth: SETTING_REPOS if it has ever been set (even to '').
   const settingRaw = safeStorageGet<unknown>(SETTING_REPOS);
   if (typeof settingRaw === 'string') {
     for (const tok of splitRepoInputs(settingRaw)) {
@@ -163,9 +307,10 @@ function getSavedRepos(): NormalizedRepo[] {
         result.push(parsed);
       }
     }
+    return result;
   }
 
-  // 2. URLs saved via the Browse Filter drawer
+  // Legacy migration fallback when SETTING_REPOS has never been saved yet.
   const raw = safeStorageGet<unknown>(STORAGE_CUSTOM_REPOS);
   if (Array.isArray(raw)) {
     for (const item of raw) {
@@ -373,30 +518,24 @@ async function safeReadText(res: Response): Promise<string> {
   throw new Error('Response body cannot be read as text in this runtime.');
 }
 
-async function getRepoExtensions(
-  repo: NormalizedRepo,
-  bypassCache?: boolean,
+async function fetchAndParseIReaderIndex(
+  candidate: NormalizedRepo,
 ): Promise<IReaderExtension[]> {
-  const cached = repoCache[repo.indexUrl];
-  const now = Date.now();
-  if (!bypassCache && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
-    return cached.items;
-  }
-  const res = await fetchApi(repo.indexUrl, { headers: HEADERS });
+  const res = await fetchApi(candidate.indexUrl, { headers: HEADERS });
   const body = await safeReadText(res);
   if (isChallengeBody(res.status, body)) {
     throw new Error(
       'IReader repository blocked automated access (HTTP ' +
         res.status +
         ' challenge). Open ' +
-        repo.indexUrl +
+        candidate.indexUrl +
         ' in WebView to verify.',
     );
   }
   if (!res.ok) {
     throw new Error(
       'Failed to fetch IReader repository ' +
-        repo.indexUrl +
+        candidate.indexUrl +
         ' (HTTP ' +
         res.status +
         ').',
@@ -407,17 +546,54 @@ async function getRepoExtensions(
     parsed = JSON.parse(body);
   } catch {
     throw new Error(
-      'IReader repository returned invalid JSON from ' + repo.indexUrl + '.',
+      'IReader repository returned invalid JSON from ' +
+        candidate.indexUrl +
+        '.',
     );
   }
   if (!Array.isArray(parsed)) {
     throw new Error(
-      'IReader repository index.json is not an array (' + repo.indexUrl + ').',
+      'IReader repository index.json is not an array (' +
+        candidate.indexUrl +
+        ').',
     );
   }
-  const items = parsed as IReaderExtension[];
-  repoCache[repo.indexUrl] = { fetchedAt: now, items };
-  return items;
+  return parsed as IReaderExtension[];
+}
+
+async function getRepoExtensions(
+  repo: NormalizedRepo,
+  bypassCache?: boolean,
+): Promise<{ items: IReaderExtension[]; resolved: NormalizedRepo }> {
+  const cacheKey = repo.rawUrl || repo.indexUrl;
+  const cached = repoCache[cacheKey];
+  const now = Date.now();
+  if (!bypassCache && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
+    return { items: cached.items, resolved: cached.resolved };
+  }
+
+  const candidates = buildIndexCandidates(repo.rawUrl || repo.indexUrl);
+  const tryList = candidates.length > 0 ? candidates : [repo];
+  let lastErr: Error | undefined;
+
+  for (const candidate of tryList) {
+    try {
+      const items = await fetchAndParseIReaderIndex(candidate);
+      repoCache[cacheKey] = { fetchedAt: now, resolved: candidate, items };
+      repoCache[candidate.indexUrl] = {
+        fetchedAt: now,
+        resolved: candidate,
+        items,
+      };
+      return { items, resolved: candidate };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw (
+    lastErr || new Error('Failed to load IReader repository: ' + repo.indexUrl)
+  );
 }
 
 function buildIconUrl(repoUrl: string, apk: string | undefined): string {
@@ -494,6 +670,7 @@ type RepoExtRecord = {
   ext: IReaderExtension;
   isCustom: boolean;
   isSaved?: boolean;
+  errorMessage?: string;
 };
 
 function sortRecords(
@@ -502,6 +679,12 @@ function sortRecords(
 ): RepoExtRecord[] {
   const copy = records.slice();
   copy.sort(function (a, b) {
+    const aErr = a.errorMessage ? 0 : 1;
+    const bErr = b.errorMessage ? 0 : 1;
+    if (aErr !== bErr) return aErr - bErr;
+    const aCust = a.isCustom ? 0 : 1;
+    const bCust = b.isCustom ? 0 : 1;
+    if (aCust !== bCust) return aCust - bCust;
     if (sortBy === 'code') {
       const diff = (b.ext.code || 0) - (a.ext.code || 0);
       if (diff !== 0) return diff;
@@ -521,6 +704,16 @@ function sortRecords(
 }
 
 function toNovelItem(rec: RepoExtRecord): Plugin.NovelItem {
+  if (rec.errorMessage) {
+    const payload = JSON.stringify({
+      repo: rec.repo,
+      message: rec.errorMessage,
+    });
+    return {
+      name: '[REPO ERROR] ' + rec.repo.replace(/^https?:\/\//i, ''),
+      path: ERROR_PATH_PREFIX + encodeURIComponent(payload),
+    };
+  }
   const ext = rec.ext;
   const pkg = (ext.pkg || '').trim();
   const lang = (ext.lang || '').toUpperCase();
@@ -540,12 +733,12 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   name = 'IReader Repo Directory';
   icon = 'src/multi/ireader/icon.png';
   site = GITHUB_REPO_URL;
-  version = '1.2.0';
+  version = '1.3.0';
 
   pluginSettings = {
     repositories: {
       type: 'Text',
-      label: 'Repositories (URLs separated by comma or space)',
+      label: 'Repositories (URLs, press Done to save)',
       value: '',
     },
     repoMode: {
@@ -603,10 +796,12 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     repoAction: {
       type: FilterTypes.Picker,
       label: 'Manage Repositories',
-      value: 'use',
+      value: 'follow',
       options: [
+        { label: 'Follow Plugin Settings', value: 'follow' },
         { label: 'Use Default + Saved Repos', value: 'use' },
         { label: 'Use Saved Repos Only', value: 'saved' },
+        { label: 'Default Repo Only', value: 'default' },
         { label: 'Remove Entered Repo URL(s)', value: 'remove' },
         { label: 'Clear All Saved Repos', value: 'clear' },
         { label: 'Clear Private Saved Entries', value: 'clearSaved' },
@@ -626,7 +821,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       label: 'Language',
       value: 'any',
       options: [
-        { label: 'All Languages', value: 'any' },
+        { label: 'All / Use Plugin Settings', value: 'any' },
         { label: 'English (en)', value: 'en' },
         { label: 'Multi (multi)', value: 'multi' },
         { label: 'Arabic (ar)', value: 'ar' },
@@ -644,8 +839,9 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     nsfw: {
       type: FilterTypes.Picker,
       label: 'Content Rating',
-      value: 'all',
+      value: 'follow',
       options: [
+        { label: 'Follow Plugin Settings', value: 'follow' },
         { label: 'All (SFW + NSFW)', value: 'all' },
         { label: 'SFW Only', value: 'sfw' },
         { label: 'NSFW Only', value: 'nsfw' },
@@ -663,7 +859,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     },
     saveEntries: {
       type: FilterTypes.Switch,
-      label: 'Save Viewed Entries Privately (metadata only)',
+      label: 'Save Viewed Entries Privately (this session)',
       value: false,
     },
   } satisfies Filters;
@@ -671,7 +867,6 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   private async handleRepoAction(
     rawCustomRepo: string,
     repoAction: string,
-    persistMode: boolean,
   ): Promise<string> {
     if (repoAction === 'clearSaved') {
       clearSavedEntries();
@@ -691,9 +886,8 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       }
       const toRemove: Record<string, boolean> = {};
       for (const tok of tokens) {
-        const parsed = parseRepoInput(tok);
-        if (parsed) {
-          toRemove[parsed.baseUrl] = true;
+        for (const cand of buildIndexCandidates(tok)) {
+          toRemove[cand.baseUrl] = true;
         }
       }
       const remaining = getSavedRepos().filter(r => !toRemove[r.baseUrl]);
@@ -714,27 +908,31 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
           throw new Error(
             'Invalid IReader repository URL "' +
               tok +
-              '". Use an https:// URL pointing to the repov2 folder or index.json.',
+              '". Use an https:// URL pointing to the repov2 folder, GitHub URL, or index.json.',
           );
         }
-        // Validate the newly entered repo immediately before saving it privately.
-        await getRepoExtensions(parsed, true);
-        if (!byBase[parsed.baseUrl]) {
-          byBase[parsed.baseUrl] = parsed;
-          updated.unshift(parsed);
+        // Validate & auto-resolve GitHub/index.min.json URLs before saving.
+        const loaded = await getRepoExtensions(parsed, true);
+        const resolved = loaded.resolved;
+        if (!byBase[resolved.baseUrl]) {
+          byBase[resolved.baseUrl] = resolved;
+          updated.unshift(resolved);
         } else {
-          byBase[parsed.baseUrl].indexUrl = parsed.indexUrl;
+          byBase[resolved.baseUrl].indexUrl = resolved.indexUrl;
         }
       }
       saveRepos(updated);
     }
 
-    if (persistMode) {
-      const nextMode =
-        repoAction === 'saved' || repoAction === 'default' ? repoAction : 'use';
-      safeStorageSet(SETTING_REPO_MODE, nextMode);
-      return nextMode;
+    if (
+      repoAction === 'saved' ||
+      repoAction === 'default' ||
+      repoAction === 'use'
+    ) {
+      safeStorageSet(SETTING_REPO_MODE, repoAction);
+      return repoAction;
     }
+    // 'follow' or unspecified: NEVER overwrite the user's Plugin Settings!
     return getRepoMode();
   }
 
@@ -773,42 +971,24 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
       options && options.filters
         ? (options.filters as unknown as Record<string, unknown>)
         : undefined;
-    const hasRepoAction = Boolean(
-      rawFilters &&
-      Object.prototype.hasOwnProperty.call(rawFilters, 'repoAction'),
-    );
-    const hasNsfwFilter = Boolean(
-      rawFilters && Object.prototype.hasOwnProperty.call(rawFilters, 'nsfw'),
-    );
     const customRepoRaw = readFilterValue(rawFilters, 'customRepo', '');
-    const repoAction = hasRepoAction
-      ? readFilterValue(rawFilters, 'repoAction', 'use')
-      : getRepoMode();
+    const repoAction = readFilterValue(rawFilters, 'repoAction', 'follow');
     const view = readFilterValue(rawFilters, 'view', 'all');
     const langFilter = readFilterValue(rawFilters, 'lang', 'any').toLowerCase();
     const selectedLangs = getSelectedLanguages();
-    const nsfwFilter = hasNsfwFilter
-      ? readFilterValue(rawFilters, 'nsfw', 'all').toLowerCase()
-      : getDefaultNsfwFilter();
+    const rawNsfw = readFilterValue(rawFilters, 'nsfw', 'follow').toLowerCase();
+    const nsfwFilter = rawNsfw === 'follow' ? getDefaultNsfwFilter() : rawNsfw;
     const sortBy =
       options && options.showLatestNovels
         ? 'code'
         : readFilterValue(rawFilters, 'sort', 'name');
-    if (
-      rawFilters &&
-      Object.prototype.hasOwnProperty.call(rawFilters, 'saveEntries')
-    ) {
-      safeStorageSet(
-        SETTING_SAVE_ENTRIES,
-        readBoolFilter(rawFilters, 'saveEntries', false),
-      );
+
+    // Never overwrite Plugin Settings saveEntries with default filter `false`.
+    if (readBoolFilter(rawFilters, 'saveEntries', false)) {
+      safeStorageSet(SETTING_SAVE_ENTRIES, true);
     }
 
-    const mode = await this.handleRepoAction(
-      customRepoRaw,
-      repoAction,
-      hasRepoAction,
-    );
+    const mode = await this.handleRepoAction(customRepoRaw, repoAction);
 
     if (view === 'saved') {
       const savedMap = getSavedEntries();
@@ -836,7 +1016,7 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     const repos = getActiveRepos(mode);
     if (repos.length === 0) {
       throw new Error(
-        'No custom IReader repositories are saved yet. Add a repo URL in Plugin Settings → Repositories (or paste it into "Add / Custom Repo URL(s)" in Filters).',
+        'No custom IReader repositories are saved yet. Paste a repo URL in Plugin Settings → Repositories (and press Done on keyboard), or in Browse → Filter → "Add / Custom Repo URL(s)".',
       );
     }
 
@@ -847,23 +1027,33 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
 
     for (const repo of repos) {
       try {
-        const items = await getRepoExtensions(repo);
+        const loaded = await getRepoExtensions(repo);
         loadedAny = true;
-        const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
-        for (const ext of items) {
+        const resolvedBase = loaded.resolved.baseUrl;
+        const isCustom = resolvedBase !== DEFAULT_REPO_URL;
+        for (const ext of loaded.items) {
           if (
             !this.matchesFilters(ext, langFilter, selectedLangs, nsfwFilter)
           ) {
             continue;
           }
-          const key = buildEntryKey(repo.baseUrl, (ext.pkg || '').trim());
+          const key = buildEntryKey(resolvedBase, (ext.pkg || '').trim());
           if (!seenKeys[key]) {
             seenKeys[key] = true;
-            filtered.push({ repo: repo.baseUrl, ext, isCustom });
+            filtered.push({ repo: resolvedBase, ext, isCustom });
           }
         }
       } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err));
+        const errObj = err instanceof Error ? err : new Error(String(err));
+        lastError = errObj;
+        if (repo.baseUrl !== DEFAULT_REPO_URL) {
+          filtered.push({
+            repo: repo.indexUrl,
+            ext: {},
+            isCustom: true,
+            errorMessage: errObj.message,
+          });
+        }
       }
     }
 
@@ -893,10 +1083,11 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
 
     for (const repo of activeRepos) {
       try {
-        const items = await getRepoExtensions(repo);
+        const loaded = await getRepoExtensions(repo);
         loadedAny = true;
-        const isCustom = repo.baseUrl !== DEFAULT_REPO_URL;
-        for (const ext of items) {
+        const resolvedBase = loaded.resolved.baseUrl;
+        const isCustom = resolvedBase !== DEFAULT_REPO_URL;
+        for (const ext of loaded.items) {
           const pkg = (ext.pkg || '').trim();
           if (!pkg) {
             continue;
@@ -913,14 +1104,14 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
             ext.sourceDir || '',
             ext.apk || '',
             ext.id !== undefined ? String(ext.id) : '',
-            repo.baseUrl,
+            resolvedBase,
             isCustom ? 'custom [custom]' : '',
           ].join(' ');
           if (terms.length === 0 || matchesSearch(haystack, terms)) {
-            const key = buildEntryKey(repo.baseUrl, pkg);
+            const key = buildEntryKey(resolvedBase, pkg);
             if (!seenKeys[key]) {
               seenKeys[key] = true;
-              matches.push({ repo: repo.baseUrl, ext, isCustom });
+              matches.push({ repo: resolvedBase, ext, isCustom });
             }
           }
         }
@@ -939,6 +1130,30 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+    if (novelPath.indexOf(ERROR_PATH_PREFIX) === 0) {
+      const payload = JSON.parse(
+        decodeURIComponent(novelPath.slice(ERROR_PATH_PREFIX.length)),
+      ) as { repo: string; message: string };
+      return {
+        path: novelPath,
+        name: 'Repository Error',
+        status: NovelStatus.Unknown,
+        summary:
+          'Could not load IReader repository:\n' +
+          payload.repo +
+          '\n\nError: ' +
+          payload.message +
+          '\n\nDouble-check the URL points to a valid IReader repov2 repository (GitHub URL, raw folder URL, index.json, or index.min.json).',
+        chapters: [
+          {
+            name: 'Error Details',
+            path: novelPath,
+            chapterNumber: 1,
+          },
+        ],
+      };
+    }
+
     const decoded = decodeItemPath(novelPath);
     const savedRepos = getSavedRepos();
     const indexUrl = getRepoIndexUrl(decoded.repo, savedRepos);
@@ -947,11 +1162,11 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     let ext: IReaderExtension | undefined;
 
     try {
-      const items = await getRepoExtensions({
+      const loaded = await getRepoExtensions({
         baseUrl: decoded.repo,
         indexUrl,
       });
-      ext = findByPkg(items, decoded.pkg);
+      ext = findByPkg(loaded.items, decoded.pkg);
     } catch (err) {
       if (!savedEntry) {
         throw err;
@@ -1030,6 +1245,27 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
+    if (chapterPath.indexOf(ERROR_PATH_PREFIX) === 0) {
+      const payload = JSON.parse(
+        decodeURIComponent(chapterPath.slice(ERROR_PATH_PREFIX.length)),
+      ) as { repo: string; message: string };
+      return (
+        '<h2>Repository Load Failed</h2>' +
+        '<p><strong>URL:</strong> ' +
+        escapeHtml(payload.repo) +
+        '</p>' +
+        '<p><strong>Error:</strong> ' +
+        escapeHtml(payload.message) +
+        '</p>' +
+        '<p>Supported formats include:</p><ul>' +
+        '<li><code>https://raw.githubusercontent.com/IReaderorg/IReader-extensions/repov2/</code></li>' +
+        '<li><code>https://github.com/IReaderorg/IReader-extensions</code></li>' +
+        '<li><code>https://github.com/user/repo/tree/repov2</code></li>' +
+        '<li><code>https://.../index.min.json</code></li>' +
+        '</ul>'
+      );
+    }
+
     const decoded = decodeItemPath(chapterPath);
     const savedRepos = getSavedRepos();
     const indexUrl = getRepoIndexUrl(decoded.repo, savedRepos);
@@ -1038,11 +1274,11 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
     let ext: IReaderExtension | undefined;
 
     try {
-      const items = await getRepoExtensions({
+      const loaded = await getRepoExtensions({
         baseUrl: decoded.repo,
         indexUrl,
       });
-      ext = findByPkg(items, decoded.pkg);
+      ext = findByPkg(loaded.items, decoded.pkg);
     } catch (err) {
       if (!savedEntry) {
         throw err;
@@ -1142,6 +1378,9 @@ class IReaderRepoDirectory implements Plugin.PluginBase {
   }
 
   resolveUrl(path: string): string {
+    if (path.indexOf(ERROR_PATH_PREFIX) === 0) {
+      return GITHUB_REPO_URL;
+    }
     try {
       const decoded = decodeItemPath(path);
       return (

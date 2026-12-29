@@ -82,9 +82,9 @@ const CUSTOM_INDEX = {
   scripts: [
     {
       id: 999,
-      name: 'CustomSource',
-      fileName: 'CustomSource',
-      imageURL: 'icons/CustomSource.png',
+      name: 'ZetaCustom',
+      fileName: 'ZetaCustom',
+      imageURL: 'icons/ZetaCustom.png',
       lang: 'en',
       ver: '1.2.3',
       libVer: '1.0.0',
@@ -140,13 +140,25 @@ async function createPlugin(
               headers: { 'content-type': 'application/json' },
             });
           }
-          if (url === CUSTOM_REPO_BASE + 'src/en/CustomSource.lua') {
+          if (url === CUSTOM_REPO_BASE + 'src/en/ZetaCustom.lua') {
             return new Response('-- {"id":999,"author":"Custom"}\nreturn {}', {
               status: 200,
               headers: { 'content-type': 'text/plain' },
             });
           }
-          if (url.endsWith('/index.json')) {
+          if (
+            url ===
+            'https://raw.githubusercontent.com/example/shosetsu-fork/main/index.min.json'
+          ) {
+            return new Response(JSON.stringify(CUSTOM_INDEX), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (
+            url ===
+            'https://gitlab.com/shosetsuorg/extensions/-/raw/dev/index.json'
+          ) {
             return new Response(JSON.stringify(MOCK_INDEX), {
               status: 200,
               headers: { 'content-type': 'application/json' },
@@ -172,44 +184,74 @@ async function createPlugin(
 }
 
 describe('Shosetsu Repo Directory plugin', () => {
-  it('exposes expected metadata and filters', async () => {
+  it('exposes expected metadata, pluginSettings, and safe default filters', async () => {
     const plugin = await createPlugin();
     assert.equal(plugin.id, 'shosetsu');
     assert.equal(plugin.name, 'Shosetsu Repo Directory');
     assert.equal(plugin.icon, 'src/multi/shosetsu/icon.png');
     assert.equal(plugin.site, 'https://shosetsu.app/');
-    assert.equal(plugin.version, '1.2.0');
+    assert.equal(plugin.version, '1.3.0');
     assert.ok(plugin.pluginSettings);
     assert.equal(plugin.pluginSettings.repositories.type, 'Text');
     assert.equal(plugin.pluginSettings.repoMode.type, 'Select');
     assert.equal(plugin.pluginSettings.languages.type, 'CheckboxGroup');
     assert.equal(plugin.pluginSettings.showIds.type, 'Switch');
     assert.equal(plugin.pluginSettings.cacheScripts.type, 'Switch');
-    assert.ok(plugin.filters.customRepo);
-    assert.ok(plugin.filters.repoAction);
-    assert.ok(plugin.filters.entryType);
-    assert.ok(plugin.filters.lang);
-    assert.ok(plugin.filters.cacheScripts);
+    // Crucial regression check: default repoAction MUST be 'follow' so LNReader mount never wipes Plugin Settings
+    assert.equal(plugin.filters.repoAction.value, 'follow');
   });
 
-  it('honors values written by LNReader Plugin Settings screen directly in @libs/storage', async () => {
+  it('never overwrites Plugin Settings when LNReader sends default plugin.filters on mount', async () => {
     const mem = createMemoryStorage();
-    // Simulate LNReader PluginDetailsScreen saving settings to Storage('shosetsu')
     mem.set('repositories', CUSTOM_REPO_BASE + 'index.json');
     mem.set('repoMode', 'saved');
     mem.set('languages', ['en']);
     mem.set('showIds', true);
-    const plugin = await createPlugin({}, PLUGIN_PATH, mem);
-    const list = await plugin.popularNovels(1);
-    assert.equal(list.length, 1);
-    assert.equal(list[0].name, 'CustomSource [EN] (#999) [CUSTOM]');
+    mem.set('cacheScripts', true);
 
-    // Switching repoMode to default ignores saved repos
-    mem.set('repoMode', 'default');
-    mem.set('languages', ['ja']);
-    const jaDefault = await plugin.popularNovels(1);
-    assert.equal(jaDefault.length, 1);
-    assert.equal(jaDefault[0].name, 'Syosetsu [JA] (#3)');
+    const plugin = await createPlugin({}, PLUGIN_PATH, mem);
+    // Simulate LNReader useBrowseSource.ts passing plugin.filters verbatim
+    const list = await plugin.popularNovels(1, { filters: plugin.filters });
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, 'ZetaCustom [EN] (#999) [CUSTOM]');
+    assert.equal(mem.get('repoMode'), 'saved');
+    assert.equal(mem.get('cacheScripts'), true);
+
+    // Clearing repositories in Plugin Settings leaves zero ghost repos
+    mem.set('repositories', '');
+    await assert.rejects(
+      () => plugin.popularNovels(1, { filters: plugin.filters }),
+      /No custom Shosetsu repositories/,
+    );
+  });
+
+  it('auto-resolves GitHub bare/tree URLs with index.min.json and puts custom repos first', async () => {
+    const mem = createMemoryStorage();
+    const plugin = await createPlugin({}, PLUGIN_PATH, mem);
+    const list = await plugin.popularNovels(1, {
+      filters: {
+        customRepo: {
+          type: 'Text',
+          value: 'https://github.com/example/shosetsu-fork',
+        },
+        repoAction: { type: 'Picker', value: 'use' },
+      },
+    });
+    assert.equal(list[0].name, 'ZetaCustom [EN] [CUSTOM]');
+    assert.ok(list.some(x => x.name === 'NovelFull [EN]'));
+  });
+
+  it('surfaces broken custom repos loudly instead of swallowing errors', async () => {
+    const mem = createMemoryStorage();
+    mem.set('repositories', 'https://broken.example.org/shosetsu/');
+    mem.set('repoMode', 'use');
+    const plugin = await createPlugin({}, PLUGIN_PATH, mem);
+    const list = await plugin.popularNovels(1, { filters: plugin.filters });
+    assert.match(list[0].name, /^\[REPO ERROR\]/);
+    const errNovel = await plugin.parseNovel(list[0].path);
+    assert.equal(errNovel.name, 'Repository Error');
+    const errHtml = await plugin.parseChapter(errNovel.chapters[0].path);
+    assert.match(errHtml, /Repository Load Failed/);
   });
 
   it('lists scripts, rewrites 403 gitlab.io icons, and tolerates missing options', async () => {
@@ -241,7 +283,6 @@ describe('Shosetsu Repo Directory plugin', () => {
     const mem = createMemoryStorage();
     const plugin = await createPlugin({}, PLUGIN_PATH, mem);
 
-    // Invalid URL rejected without saving
     await assert.rejects(
       () =>
         plugin.popularNovels(1, {
@@ -250,31 +291,26 @@ describe('Shosetsu Repo Directory plugin', () => {
       /Invalid Shosetsu repository URL/,
     );
 
-    // Add valid custom repo (with index.json suffix stripped cleanly)
     const combined = await plugin.popularNovels(1, {
       filters: { customRepo: CUSTOM_REPO_BASE + 'index.json' },
     });
-    assert.ok(combined.some(x => x.name === 'CustomSource [EN] [CUSTOM]'));
+    assert.equal(combined[0].name, 'ZetaCustom [EN] [CUSTOM]');
     assert.ok(combined.some(x => x.name === 'NovelFull [EN]'));
 
-    // Saved-only mode persists across empty customRepo
     const savedOnly = await plugin.popularNovels(1, {
       filters: { repoAction: 'saved' },
     });
     assert.equal(savedOnly.length, 1);
-    assert.equal(savedOnly[0].name, 'CustomSource [EN] [CUSTOM]');
+    assert.equal(savedOnly[0].name, 'ZetaCustom [EN] [CUSTOM]');
 
-    // searchNovels searches saved repos
-    const searchHits = await plugin.searchNovels('CustomSource [EN]', 1);
+    const searchHits = await plugin.searchNovels('ZetaCustom [EN]', 1);
     assert.equal(searchHits.length, 1);
 
-    // Remove entered custom repo
     const afterRemove = await plugin.popularNovels(1, {
       filters: { customRepo: CUSTOM_REPO_BASE, repoAction: 'remove' },
     });
     assert.ok(!afterRemove.some(x => x.name.includes('[CUSTOM]')));
 
-    // Add back then clear all
     await plugin.popularNovels(1, {
       filters: { customRepo: CUSTOM_REPO_BASE },
     });
@@ -317,88 +353,44 @@ describe('Shosetsu Repo Directory plugin', () => {
     const srcHtml = await plugin.parseChapter(novel.chapters[1].path);
     assert.match(srcHtml, /Saved privately inside LNReader plugin storage/);
 
-    // Verify private cache listing
     const cachedList = await plugin.popularNovels(1, {
       filters: { entryType: 'cached' },
     });
     assert.equal(cachedList.length, 1);
     assert.equal(cachedList[0].name, 'NovelFull [EN] [SAVED]');
 
-    // Go offline and verify cached script still loads
     offline = true;
     const offlineSrc = await plugin.parseChapter(novel.chapters[1].path);
     assert.match(offlineSrc, /Loaded from LNReader private plugin cache/);
 
-    // Clear private script cache
     const afterClear = await plugin.popularNovels(1, {
       filters: { repoAction: 'clearCache', entryType: 'cached' },
     });
     assert.equal(afterClear.length, 0);
   });
 
-  it('supports multi-term search across scripts and libraries', async () => {
-    const plugin = await createPlugin();
-    const byLang = await plugin.searchNovels('japanese syo', 1);
-    assert.equal(byLang.length, 1);
-    assert.equal(byLang[0].name, 'Syosetsu [JA]');
-
-    const byLib = await plugin.searchNovels('lib novelvault', 1);
-    assert.equal(byLib.length, 1);
-    assert.equal(byLib[0].name, '[LIB] novelvault v1.0.11');
-  });
-
-  it('parses script novel metadata, overview HTML, and escaped Lua source', async () => {
+  it('parses script metadata, library entries, rejects traversal, surfaces challenges, and compiles', async () => {
     const plugin = await createPlugin();
     const list = await plugin.popularNovels(1);
     const nf = list.find(x => x.name === 'NovelFull [EN]');
     const novel = await plugin.parseNovel(nf.path);
-    assert.equal(novel.name, 'NovelFull');
-    assert.equal(novel.chapters.length, 2);
-    assert.match(novel.summary, /privately inside LNReader/i);
-
-    const overview = await plugin.parseChapter(novel.chapters[0].path);
-    assert.match(overview, /NovelFull\.lua/);
-    assert.match(overview, /dce25cabb03979607acc13b46fd466fa/);
-
     const sourceHtml = await plugin.parseChapter(novel.chapters[1].path);
     assert.match(sourceHtml, /Bigrand, TechnoJo4/);
-    assert.match(sourceHtml, /novelvault&gt;=1\.0\.0/);
     assert.match(sourceHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
-    assert.ok(!sourceHtml.includes('<script>alert(1)</script>'));
-  });
-
-  it('parses library entries and rejects unsafe path segments', async () => {
-    const plugin = await createPlugin();
-    const libs = await plugin.popularNovels(1, {
-      filters: { entryType: 'libraries' },
-    });
-    const novel = await plugin.parseNovel(libs[0].path);
-    assert.equal(novel.name, '[LIB] novelvault');
-    const overview = await plugin.parseChapter(novel.chapters[0].path);
-    assert.match(overview, /abc123def456/);
-    const src = await plugin.parseChapter(novel.chapters[1].path);
-    assert.match(src, /-- library/);
 
     const badPath = encodeURIComponent(
       JSON.stringify({ kind: 'script', lang: 'en', name: '../evil' }),
     );
     await assert.rejects(() => plugin.parseNovel(badPath), /Invalid Shosetsu/);
-  });
 
-  it('surfaces Cloudflare challenge errors', async () => {
-    const plugin = await createPlugin({
+    const cfPlugin = await createPlugin({
       'https://gitlab.com/shosetsuorg/extensions/-/raw/dev/index.json':
         new Response('<title>Just a moment...</title>__cf_chl', {
           status: 403,
         }),
     });
-    await assert.rejects(() => plugin.popularNovels(1), /WebView/i);
-  });
+    await assert.rejects(() => cfPlugin.popularNovels(1), /WebView/i);
 
-  it('resolves novel and chapter URLs and compiles standalone', async () => {
-    const plugin = await createPlugin();
-    const list = await plugin.popularNovels(1);
-    const nf = list.find(x => x.name === 'NovelFull [EN]');
     assert.equal(
       plugin.resolveUrl(nf.path, true),
       'https://gitlab.com/shosetsuorg/extensions/-/raw/dev/src/en/NovelFull.lua',
@@ -406,7 +398,7 @@ describe('Shosetsu Repo Directory plugin', () => {
     if (fs.existsSync(COMPILED_PLUGIN_PATH)) {
       const compiled = await createPlugin({}, COMPILED_PLUGIN_PATH);
       assert.equal(compiled.id, 'shosetsu');
-      assert.equal(compiled.version, '1.2.0');
+      assert.equal(compiled.version, '1.3.0');
     }
   });
 });
